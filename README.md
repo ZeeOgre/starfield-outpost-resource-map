@@ -142,3 +142,8 @@ version, raise the version in `src/main.cpp` before merging.
 ## Credits
 Uses [Dear ImGui](https://github.com/ocornut/imgui) (MIT) and [MinHook](https://github.com/TsudaKageyu/minhook) (BSD 2-Clause).
 Author: tuffant21.
+
+Depth selection prefers half-resolution textures from the closest standard output preset: FHD, WQHD/QHD, ultrawide QHD,
+Dual QHD, 4K UHD, 5K2K, 5K, 6K and 8K UHD. For example, windowed 5120x1409 prefers 2560x720 depth.
+If that texture is unavailable or fails validation, other eligible textures are tried. Actual output/texture dimensions remain
+in use for drawing and readback. Preset availability does not mean a mode has been validated; 6K/8K are unverified.

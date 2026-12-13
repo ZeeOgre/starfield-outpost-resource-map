@@ -66,3 +66,8 @@ CREDITS
 Thanks to the SFSE team (Starfield Script Extender), the author of Address Library for SFSE Plugins, and the CommonLibSF community whose
 published structure layouts helped. Uses Dear ImGui (MIT) and MinHook by Tsuda Kageyu (BSD 2-Clause), see the Licenses folder.
 Source code and bug reports: https://github.com/tuffant21/starfield-outpost-resource-map
+
+Depth selection prefers half-resolution textures from the closest standard output preset: FHD, WQHD/QHD, ultrawide QHD,
+Dual QHD, 4K UHD, 5K2K, 5K, 6K and 8K UHD. For example, windowed 5120x1409 prefers 2560x720 depth.
+If that texture is unavailable or fails validation, other eligible textures are tried. Actual output/texture dimensions remain
+in use for drawing and readback. Preset availability does not mean a mode has been validated; 6K/8K are unverified.

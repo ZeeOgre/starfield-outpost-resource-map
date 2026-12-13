@@ -4,6 +4,7 @@
 #include "surfacemap.h"
 #include "camera.h"
 #include "depthcap.h"
+#include "resolution.h"
 #include "log.h"
 #include "keybinds.h"
 #include "addr.h"
@@ -37,11 +38,9 @@ namespace rs
 
 		const char* ResolutionProbeLabel(UINT w, UINT h)
 		{
-			if (w == 3840 && h == 1440) return "3840x1440 ultrawide probe";
-			if (w == 5120 && h == 1440) return "5120x1440 ultrawide probe";
-			if (w == 3840 && h == 2160) return "3840x2160 4K probe";
-			if (w == 5120 && h == 2160) return "5120x2160 5K probe";
-			return "unlisted resolution";
+			for (const auto& preset : kResolutionPresets)
+				if (w == preset.width && h == preset.height) return preset.name;
+			return "nonstandard output";
 		}
 
 		PresentFn oPresent = nullptr;

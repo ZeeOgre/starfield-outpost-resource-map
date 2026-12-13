@@ -6,6 +6,7 @@
 //  * A worker thread inverts the depth exactly with the game's own view-projection rows and stores the visible terrain in an
 //    8 m height grid. The grid is a lock-free table so the render thread can look heights up without contention.
 #include "depthcap.h"
+#include "resolution.h"
 #include "log.h"
 
 #include <windows.h>
@@ -51,26 +52,34 @@ namespace rs
 		// ======================= tracking of depth textures =======================
 		struct DInfo { UINT64 w{}; UINT h{}; DXGI_FORMAT fmt{}; };
 
-		struct ResolutionProbe { const char* label; UINT w, h; };
-		constexpr ResolutionProbe kResolutionProbes[] = {
-			{ "3840x1440", 3840, 1440 },
-			{ "5120x1440", 5120, 1440 },
-			{ "3840x2160", 3840, 2160 },
-			{ "5120x2160", 5120, 2160 },
-		};
-
 		void LogResolutionProbe(UINT64 w, UINT h)
 		{
-			constexpr UINT scales[] = { 1, 2, 4 };
-			for (const auto& probe : kResolutionProbes) {
-				for (UINT scale : scales) {
-					if (w == probe.w / scale && h == probe.h / scale) {
-						Log("depth probe: observed candidate texture %llux%u matches %s target dimensions at 1/%u scale (not evidence of active output mode)", static_cast<unsigned long long>(w), h, probe.label, scale);
-						return;
-					}
+			// Always report observed dimensions, including nonstandard/windowed depth textures.
+			Log("depth texture: observed %llux%u", static_cast<unsigned long long>(w), h);
+			for (const auto& preset : kResolutionPresets) {
+				for (UINT scale : { 1u, 2u, 4u }) {
+					if (w == preset.width / scale && h == preset.height / scale)
+						Log("depth preset match: %s %ux%u at 1/%u (dimension match only)", preset.name, preset.width, preset.height, scale);
 				}
 			}
 		}
+
+		// Rank actual textures, never create or resize one. Snap the desired half-size to the
+		// nearest core preset; retain broad probing when that texture is absent or invalid.
+		double CandidateScore(const DInfo& info, const ResolutionPreset& preset, float W, float H)
+		{
+			const auto error = [&](double width, double height) {
+				const double dx = (static_cast<double>(info.w) - width) / width;
+				const double dy = (static_cast<double>(info.h) - height) / height;
+				return dx * dx + dy * dy;
+			};
+			const double snapped = error(preset.width * 0.5, preset.height * 0.5);
+			if (snapped < 1e-12) return 0;                 // forced standard half-size first
+			const double actual = error(W * 0.5, H * 0.5);
+			if (actual < 0.0004) return 1 + actual;        // actual half-size / minor padding next
+			return 2 + std::min(snapped, actual);         // remaining candidates still get tried
+		}
+		std::atomic<unsigned> g_outputEpoch{ 0 };
 
 		std::mutex                                   g_mu;          // guards g_info / g_held
 		std::unordered_map<ID3D12Resource*, DInfo>   g_info;
@@ -162,6 +171,7 @@ namespace rs
 		ID3D12Fence*               g_fence = nullptr;
 		UINT64                     g_fenceVal = 0;
 		bool                       g_pending = false;
+		unsigned                   g_pendingEpoch = 0;
 		DWORD                      g_lastSubmit = 0;
 		DWORD                      g_sinceOpen = 0;             // ms since the Surface Map was opened (see DepthTick)
 		D3D12_PLACED_SUBRESOURCE_FOOTPRINT g_pfp{};
@@ -181,7 +191,7 @@ namespace rs
 		ID3D12Resource*                      g_newestSeen = nullptr;
 		std::mutex                           g_selMu;
 
-		struct Job { std::vector<float> d; int w{}, h{}; SMCamera cam; float W{}, H{}, player[3]{}; ID3D12Resource* cand{}; };
+		struct Job { std::vector<float> d; int w{}, h{}; SMCamera cam; float W{}, H{}, player[3]{}; ID3D12Resource* cand{}; unsigned outputEpoch{}; };
 		std::mutex           g_jmu;
 		Job                  g_job;
 		std::atomic<bool>    g_hasJob{ false };
@@ -204,6 +214,7 @@ namespace rs
 		void ProcessJob(Job& j)
 		{
 			if (g_clearHeights.exchange(false)) ClearHeights();
+			if (j.outputEpoch != g_outputEpoch.load()) return; // discard capture from the previous output size
 			const int w = j.w, h = j.h;
 			if (!j.cam.hasProj) return;
 
@@ -221,6 +232,7 @@ namespace rs
 			}
 			auto reject = [&](const char* why) {
 				std::lock_guard g(g_selMu);
+				if (j.outputEpoch != g_outputEpoch.load()) return;
 				g_bad.insert(j.cand);
 				g_retryAt.erase(j.cand);
 				if (g_sel == j.cand) g_sel = nullptr;
@@ -228,6 +240,7 @@ namespace rs
 			};
 			auto defer = [&](const char* why) {
 				std::lock_guard g(g_selMu);
+				if (j.outputEpoch != g_outputEpoch.load()) return;
 				g_retryAt[j.cand] = GetTickCount() + 1000;
 				if (g_sel == j.cand) g_sel = nullptr;
 				Log("depth height: candidate %dx%d deferred: %s", w, h, why);
@@ -254,10 +267,11 @@ namespace rs
 			if (centerD > 0) {   // the depth predicted at the map target must match what the buffer holds
 				const float zT = M[12] * j.cam.tx + M[13] * j.cam.ty + M[14] * j.cam.tz + M[15];
 				const float ratio = centerD / ((1.f - lam) - mu / zT);
-				if (!(ratio > 0.5f && ratio < 2.0f)) { if (!already) reject("depth does not match the camera model"); return; }
+				if (!(ratio > 0.5f && ratio < 2.0f)) { if (already) defer("selected depth no longer matches the camera model"); else reject("depth does not match the camera model"); return; }
 			} else if (!already) return;
 			{
 				std::lock_guard g(g_selMu);
+				if (j.outputEpoch != g_outputEpoch.load()) return;
 				if (g_sel != j.cand) { g_sel = j.cand; Log("depth height: using the %dx%d depth buffer (ground %.0f%% of it)", w, h, nzfrac * 100.0); }
 			}
 
@@ -442,7 +456,16 @@ namespace rs
 
 	void DepthTick(ID3D12Device* dev, ID3D12CommandQueue* q, const SMCamera& cam, float W, float H)
 	{
-		if (!dev || !q || !cam.hasProj) return;
+		if (!dev || !q || !cam.hasProj || !std::isfinite(W) || !std::isfinite(H) || W <= 0 || H <= 0) return;
+		static float outputW = 0, outputH = 0;
+		const auto& preset = NearestResolution(W, H);
+		if (W != outputW || H != outputH) {
+			std::lock_guard g(g_selMu);
+			++g_outputEpoch;
+			g_sel = nullptr; g_bad.clear(); g_retryAt.clear();
+			outputW = W; outputH = H;
+			Log("depth preference: actual output %.0fx%.0f; actual half %.1fx%.1f -> nearest core %s %ux%u, preferred depth %ux%u; actual dimensions retained for capture/projection", W, H, W * 0.5f, H * 0.5f, preset.name, preset.width, preset.height, preset.width / 2, preset.height / 2);
+		}
 		if (!g_workerStarted.exchange(true)) g_worker = new std::thread(WorkerMain);
 		{   // note when the map was opened: the terrain around the camera is still streaming in for a while, so heights are refreshed faster then
 			static DWORD s_lastCall = 0, s_openTick = 0;
@@ -470,6 +493,7 @@ namespace rs
 				for (int y = 0; y < j.h; ++y) std::memcpy(&j.d[static_cast<size_t>(y) * j.w], base + static_cast<size_t>(y) * g_pfp.Footprint.RowPitch, static_cast<size_t>(j.w) * 4);
 				D3D12_RANGE none{ 0, 0 };
 				g_rb->Unmap(0, &none);
+				j.outputEpoch = g_pendingEpoch;
 				j.cam = g_pcam; j.W = g_pW; j.H = g_pH; j.cand = g_pcand;
 				for (int i = 0; i < 3; ++i) j.player[i] = g_pplayer[i];
 				{ std::lock_guard g(g_jmu); g_job = std::move(j); g_hasJob = true; }
@@ -496,11 +520,19 @@ namespace rs
 				if (f != g_info.end()) cands.push_back({ *it, f->second });
 			}
 		}
-		if (cands.empty()) return;
+		if (cands.empty()) {
+			static DWORD lastEmptyLog = 0;
+			if (now - lastEmptyLog >= 5000) { lastEmptyLog = now; Log("depth capture: no eligible tracked textures for actual output %.0fx%.0f", W, H); }
+			return;
+		}
+		const auto newest = cands.front().first;
+		std::stable_sort(cands.begin(), cands.end(), [&](const auto& a, const auto& b) {
+			return CandidateScore(a.second, preset, W, H) < CandidateScore(b.second, preset, W, H);
+		});
 		ID3D12Resource* pick = nullptr;
 		{
 			std::lock_guard g(g_selMu);
-			if (cands.front().first != g_newestSeen) { g_newestSeen = cands.front().first; g_bad.clear(); g_retryAt.clear(); }   // a new texture appeared: re-evaluate
+			if (newest != g_newestSeen) { g_newestSeen = newest; g_bad.clear(); g_retryAt.clear(); }   // a new texture appeared: re-evaluate
 			if (g_sel) for (auto& c : cands) if (c.first == g_sel) pick = c.first;
 			if (!pick) for (auto& c : cands) {
 				if (g_bad.count(c.first)) continue;
@@ -511,6 +543,16 @@ namespace rs
 			}
 		}
 		if (!pick) return;
+		static ID3D12Resource* lastPick = nullptr;
+		static unsigned lastPickEpoch = 0;
+		if (pick != lastPick || lastPickEpoch != g_outputEpoch.load()) {
+			for (const auto& candidate : cands) if (candidate.first == pick) {
+				Log("depth attempt: actual texture %llux%u format=%u; preferred standard half=%ux%u; path=%s", static_cast<unsigned long long>(candidate.second.w), candidate.second.h, static_cast<unsigned>(candidate.second.fmt), preset.width / 2, preset.height / 2,
+					candidate.second.w == preset.width / 2 && candidate.second.h == preset.height / 2 ? "standard-half" : "fallback-probe");
+				break;
+			}
+			lastPick = pick; lastPickEpoch = g_outputEpoch.load();
+		}
 		{   // take our own reference while the texture is still tracked, so the game thread cannot free it under us
 			std::lock_guard g(g_mu);
 			if (std::find(g_held.begin(), g_held.end(), pick) == g_held.end()) return;
@@ -531,6 +573,7 @@ namespace rs
 		ID3D12CommandList* lists[] = { g_cl };
 		q->ExecuteCommandLists(1, lists);
 		q->Signal(g_fence, ++g_fenceVal);
+		g_pendingEpoch = g_outputEpoch.load();
 		g_pending = true;
 		g_pendingRes = pick;   // reference released when the readback completes
 		g_lastSubmit = now;
