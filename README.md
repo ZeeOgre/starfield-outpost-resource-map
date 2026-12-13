@@ -6,7 +6,7 @@ stand could extract, and shows nearby resources on a mini map.
 
 ## Features
 - **Surface Map overlay** - open the Surface Map and see the resources drawn directly on the terrain, one color per resource.
-  A legend shows the nearest of each, and a circle follows your cursor to show what a beacon built there would extract.
+  A legend shows the nearest of each, and two configurable radius rings follow your cursor.
 - **Outpost Resources panel** - the resources within beacon range of where you stand, and how much of the area each covers.
 - **Mini map** - nearby resources around you, with a legend of the nearest of each. It turns with your view in first person, third person and vehicles.
 
@@ -26,6 +26,27 @@ The mod remembers which views you have open (panel, mini map, Surface Map overla
 `Documents\My Games\Starfield\SFSE\OutpostResourceMap\settings.ini`, so they come back the next time you start the game (and after a
 hot reload, see below). The panel and the mini map hide themselves while a game menu (pause, Tab, inventory, loading) is open and come back when it
 closes. Delete that file to go back to the defaults.
+
+Edit `Documents\My Games\Starfield\SFSE\OutpostResourceMap\settings.ini` and restart the game to configure the displayed rings:
+
+```ini
+miniMapInnerRing=-1
+miniMapOuterRing=250
+overlayInnerRing=-1
+overlayOuterRing=250
+miniMapZoom=100
+```
+
+Ring values accept positive finite metres or `-1` to follow the outpost beacon radius. Invalid values retain the default (or the previous valid value
+if a key is repeated). The beacon fallback is the verified base-game 150m value: `OutpostBuildAreaRadius` (AVIF `0x63FC5`) on
+`OutpostBeaconActivator` (`0x2C60E9`). There is no supported dynamic read in this plugin, so changes made by other mods are not detected.
+`WorkshopRestrictedBuildRadius` (AVIF `0x6CA31`, WRBR) is a different value and is not used.
+
+Both maps show inner and outer rings around the candidate build point: the player on the mini map, the cursor-ground point on the Surface Map
+(map centre when unavailable). Surface Map rings and their centre marker share one flat plane at the map target height; terrain does not warp them.
+These settings affect displayed rings only; the resource scan/panel and "Build at the +" summary still use 150m.
+The default mini map zoom is a 100m half-width (200m-wide span), centred on the player. An explicitly saved zoom is honored (60-600m half-width).
+The settings save path preserves all five values when visibility or zoom changes. Key bindings remain in `controls.ini`.
 
 ## Requirements
 - Starfield (Steam)

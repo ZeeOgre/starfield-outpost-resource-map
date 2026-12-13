@@ -77,7 +77,7 @@ The Address Library has no entries for field offsets; they are validated at run 
 
 ## Drawing the resource squares on the Surface Map (src/overlay.cpp, src/depthcap.cpp)
 - Each square is placed on the terrain with a height taken from the scene depth buffer (read back every ~66 ms while the view changes, once a second when still).
-  `TerrainHeightRobust` replaces a height that is more than 12 m off the median of its neighbours; the base circle also smooths its heights along the ring.
+  `TerrainHeightRobust` replaces a height that is more than 12 m off the median of its neighbours for resource squares. The radius rings do not sample terrain heights.
 - The game has no per-point terrain height function, so a square can only be placed where the Surface Map camera has seen the ground.
 - Squares are not depth-tested by the overlay, so a square with a slightly low height used to appear "inside" a hill as a stray dot. `DepthHidden` fixes that
   the way a renderer would: the newest depth capture is kept (`DepthView`, together with the view-projection it was rendered with); a square whose
@@ -136,3 +136,34 @@ never rewritten, so a user's edits stay). Actions: `panel` (F1), `miniMap` (F2),
 - The 4 ms polling thread in `overlay.cpp` latches presses for exactly the bound keys; each frame the presses are copied into a local table, so two actions may share a key.
 - The hints drawn on screen (panel footer, Surface Map banner) are built from `KeyName()` of the current bindings; an unbound action is left out of the hint.
 - `F11` (hot reload, dev build only) is fixed and not part of this file. The old on-screen log (F7) was removed; the log file is the only log.
+
+## Displayed radius settings and beacon fallback
+
+Edit `Documents\My Games\Starfield\SFSE\OutpostResourceMap\settings.ini` and restart the game to configure the displayed rings:
+
+```ini
+miniMapInnerRing=-1
+miniMapOuterRing=250
+overlayInnerRing=-1
+overlayOuterRing=250
+miniMapZoom=100
+```
+
+Ring values accept positive finite metres or `-1` to follow the outpost beacon radius. Invalid values retain the default (or the previous valid value
+if a key is repeated). The beacon fallback is the verified base-game 150m value: `OutpostBuildAreaRadius` (AVIF `0x63FC5`) on
+`OutpostBeaconActivator` (`0x2C60E9`). There is no supported dynamic read in this plugin, so changes made by other mods are not detected.
+`WorkshopRestrictedBuildRadius` (AVIF `0x6CA31`, WRBR) is a different value and is not used.
+
+Both maps show inner and outer rings around the candidate build point: the player on the mini map, the cursor-ground point on the Surface Map
+(map centre when unavailable). Surface Map rings and their centre marker share one flat plane at the map target height; terrain does not warp them.
+These settings affect displayed rings only; the resource scan/panel and "Build at the +" summary still use 150m.
+The default mini map zoom is a 100m half-width (200m-wide span), centred on the player. An explicitly saved zoom is honored (60-600m half-width).
+The settings save path preserves all five values when visibility or zoom changes. Key bindings remain in `controls.ini`.
+
+## Resolution diagnostics and transient depth candidates
+
+- At overlay startup and after a successful resize, logs report actual swapchain dimensions and label 3840x1440, 5120x1440, 3840x2160 and 5120x2160 target modes. Startup also reports backbuffer and client dimensions.
+- Depth creation diagnostics report observed candidate texture dimensions matching full, half or quarter dimensions of those targets. A texture-size match alone does not establish the active output mode or a successful capture.
+- Candidates allow dimensions from 640x360 through 8192x4320, with a 16 Mi-pixel ceiling, single sampling and the existing depth/stencil format checks. The existing held-texture count and memory budgets remain.
+- Almost-empty captures and candidates missing centre terrain depth are deferred for 1000ms instead of permanently rejected, allowing streaming terrain to arrive and other candidates to be tried. Camera-model mismatches still reject new candidates.
+- These are diagnostics and candidate/retry improvements, not evidence that an ultrawide rendering bug is fixed. None of the four target output modes was observed or validated during this change; no game runtime validation or tests were performed.

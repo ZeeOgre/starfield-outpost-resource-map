@@ -18,6 +18,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <cstdlib>
+#include <cctype>
 
 #include "MinHook.h"
 #include "imgui.h"
@@ -31,6 +33,15 @@ namespace rs
 		using PresentFn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT, UINT);
 		using ExecFn = void(STDMETHODCALLTYPE*)(ID3D12CommandQueue*, UINT, ID3D12CommandList* const*);
 		using ResizeFn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT, UINT, UINT, DXGI_FORMAT, UINT);
+
+		const char* ResolutionProbeLabel(UINT w, UINT h)
+		{
+			if (w == 3840 && h == 1440) return "3840x1440 ultrawide probe";
+			if (w == 5120 && h == 1440) return "5120x1440 ultrawide probe";
+			if (w == 3840 && h == 2160) return "3840x2160 4K probe";
+			if (w == 5120 && h == 2160) return "5120x2160 5K probe";
+			return "unlisted resolution";
+		}
 
 		PresentFn oPresent = nullptr;
 		ExecFn    oExec = nullptr;
@@ -62,17 +73,31 @@ namespace rs
 
 		bool     g_panelOn = false;          // the Outpost Resources panel (off by default)
 		bool     g_miniVisible = false;
-		float    g_zoomMini = 250.f;          // half-width of the mini map in metres (zoom keys)
+		float    g_zoomMini = 100.f;          // half-width of the mini map in metres (zoom keys)
 		bool     g_smEnabled = true;          // draw resources over the in-game Surface Map
 		bool     g_smActive = false;          // surface map open (and the overlay on) this frame
 		Snapshot g_snap;
 
 		// ---- settings: which views are open, remembered in Documents\My Games\Starfield\SFSE\OutpostResourceMap\settings.ini
 		// so they come back after a restart and after a hot reload. Written only when something changed; a missing or damaged file means defaults.
-		struct Settings { bool panel = false, mini = false, surface = true; float zoom = 250.f; };
+		struct Settings { bool panel = false, mini = false, surface = true; float zoom = 100.f; float miniInner = -1.f, miniOuter = 250.f, overlayInner = -1.f, overlayOuter = 250.f; };
 		Settings g_savedSettings;
-		Settings CurrentSettings() { return { g_panelOn, g_miniVisible, g_smEnabled, g_zoomMini }; }
+		float g_miniInner = -1.f, g_miniOuter = 250.f, g_overlayInner = -1.f, g_overlayOuter = 250.f;
+		Settings CurrentSettings() { return { g_panelOn, g_miniVisible, g_smEnabled, g_zoomMini, g_miniInner, g_miniOuter, g_overlayInner, g_overlayOuter }; }
 		std::filesystem::path SettingsPath() { return DataDir() / L"settings.ini"; }
+
+		// Reject malformed/non-finite numbers; invalid settings retain their current default/value.
+		bool ParseSettingNumber(const std::string& text, float& value)
+		{
+			char* end = nullptr;
+			const float v = std::strtof(text.c_str(), &end);
+			if (end == text.c_str() || !std::isfinite(v)) return false;
+			while (*end && std::isspace(static_cast<unsigned char>(*end))) ++end;
+			if (*end) return false;
+			value = v;
+			return true;
+		}
+		float RingRadius(float configured) { return configured == -1.f ? kOutpostBeaconBuildRadius : configured; }
 
 		void LoadSettings()
 		{
@@ -86,7 +111,13 @@ namespace rs
 				if (key == "panel") g_panelOn = on;
 				else if (key == "miniMap") g_miniVisible = on;
 				else if (key == "surfaceMap") g_smEnabled = on;
-				else if (key == "miniMapZoom") { const float z = static_cast<float>(std::atof(val.c_str())); if (z >= 60.f && z <= 600.f) g_zoomMini = z; }
+				else if (key == "miniMapZoom") { float z; if (ParseSettingNumber(val, z) && z >= 60.f && z <= 600.f) g_zoomMini = z; }
+				else {
+					float* radius = key == "miniMapInnerRing" ? &g_miniInner : key == "miniMapOuterRing" ? &g_miniOuter
+						: key == "overlayInnerRing" ? &g_overlayInner : key == "overlayOuterRing" ? &g_overlayOuter : nullptr;
+					float r;
+					if (radius && ParseSettingNumber(val, r) && (r == -1.f || r > 0.f)) *radius = r;
+				}
 			}
 			g_savedSettings = CurrentSettings();
 		}
@@ -95,11 +126,15 @@ namespace rs
 		{
 			const Settings s = CurrentSettings();
 			if (s.panel == g_savedSettings.panel && s.mini == g_savedSettings.mini && s.surface == g_savedSettings.surface
-			&& std::fabs(s.zoom - g_savedSettings.zoom) < 0.01f) return;
-			g_savedSettings = s;
+			&& std::fabs(s.zoom - g_savedSettings.zoom) < 0.01f
+			&& s.miniInner == g_savedSettings.miniInner && s.miniOuter == g_savedSettings.miniOuter
+			&& s.overlayInner == g_savedSettings.overlayInner && s.overlayOuter == g_savedSettings.overlayOuter) return;
 			std::ofstream f(SettingsPath(), std::ios::trunc);
 			if (!f) return;
-			f << "panel=" << s.panel << "\nminiMap=" << s.mini << "\nsurfaceMap=" << s.surface << "\nminiMapZoom=" << s.zoom << "\n";
+			f << "panel=" << s.panel << "\nminiMap=" << s.mini << "\nsurfaceMap=" << s.surface << "\nminiMapZoom=" << s.zoom << "\n"
+				<< "miniMapInnerRing=" << s.miniInner << "\nminiMapOuterRing=" << s.miniOuter
+				<< "\noverlayInnerRing=" << s.overlayInner << "\noverlayOuterRing=" << s.overlayOuter << "\n";
+			if (f) g_savedSettings = s;
 		}
 
 		void SrvAlloc(ImGui_ImplDX12_InitInfo* info, D3D12_CPU_DESCRIPTOR_HANDLE* cpu, D3D12_GPU_DESCRIPTOR_HANDLE* gpu)
@@ -185,6 +220,13 @@ namespace rs
 				FAILED(g_dev->CreateDescriptorHeap(&rd, IID_PPV_ARGS(&g_rtvHeap)))) { sc3->Release(); CleanupInit(); return false; }
 			g_rtvInc = g_dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
 			if (!CreateFrames(sc3, n)) { sc3->Release(); CleanupInit(); return false; }
+			RECT client{};
+			if (g_hwnd) GetClientRect(g_hwnd, &client);
+			{
+				const D3D12_RESOURCE_DESC bb = g_frames[0].backbuf->GetDesc();
+				Log("overlay: startup probe %s; swapchain %ux%u, backbuffer %llux%u, client %ldx%ld", ResolutionProbeLabel(desc.BufferDesc.Width, desc.BufferDesc.Height), desc.BufferDesc.Width, desc.BufferDesc.Height,
+					static_cast<unsigned long long>(bb.Width), bb.Height, client.right - client.left, client.bottom - client.top);
+			}
 			if (FAILED(g_dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, g_frames[0].alloc, nullptr, IID_PPV_ARGS(&g_cl)))) { sc3->Release(); CleanupInit(); return false; }
 			g_cl->Close();
 			if (FAILED(g_dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&g_fence))) || !(g_fenceEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr))) { sc3->Release(); CleanupInit(); return false; }
@@ -382,18 +424,18 @@ namespace rs
 				dl->AddQuadFilled(toScreen(cell.x, cell.y), toScreen(cell.x + s, cell.y), toScreen(cell.x + s, cell.y + s), toScreen(cell.x, cell.y + s),
 					cell.color == 1 ? IM_COL32(34, 38, 46, 255) : cell.color);
 			}
-			// range rings around the player at a readable step
+			// Configured display radii, centred on the player.
 			{
-				static const float steps[] = { 25, 50, 100, 250, 500, 1000, 2000, 5000 };
-				float step = steps[7];
-				for (float s : steps) if (s * ppm >= S * 0.12f) { step = s; break; }
-				for (float r = step; r < half * 2.f && r * ppm < S * 1.5f; r += step) {
-					dl->AddCircle(c, r * ppm, IM_COL32(255, 255, 255, 34), 64);
+				const float rings[] = { RingRadius(g_miniInner), RingRadius(g_miniOuter) };
+				for (int i = 0; i < 2; ++i) {
+					const float r = rings[i], rp = r * ppm;
+					if (!std::isfinite(rp) || rp > S * 1.5f) continue; // wholly outside the clipped mini map
+					const ImU32 color = i == 0 ? IM_COL32(255, 255, 255, 150) : IM_COL32(255, 255, 255, 85);
+					dl->AddCircle(c, rp, color, 64, i == 0 ? 2.f : 1.5f);
 					char t[24]; FmtDist(t, sizeof(t), r);
-					dl->AddText(ImVec2(c.x + r * ppm * 0.7071f + 2.f, c.y - r * ppm * 0.7071f - 12.f), IM_COL32(255, 255, 255, 120), t);
+					dl->AddText(ImVec2(c.x + rp * 0.7071f + 2.f, c.y - rp * 0.7071f - 12.f), color, t);
 				}
 			}
-			dl->AddCircle(c, GetRadius() * ppm, IM_COL32(255, 255, 255, 120), 64, 1.5f);   // outpost radius
 			// player arrow: fixed, pointing up (the map turns instead)
 			const float L = 10.f;
 			dl->AddTriangleFilled(ImVec2(c.x, c.y - L), ImVec2(c.x - L * 0.55f, c.y + L * 0.6f), ImVec2(c.x + L * 0.55f, c.y + L * 0.6f), IM_COL32(255, 255, 255, 255));
@@ -642,45 +684,31 @@ namespace rs
 				}
 			}
 			{
-				// The circle follows the mouse, so its inputs are noisy frame to frame (cursor ray, depth pixels). Everything it uses is smoothed in time:
-				// the cursor point, and the height of each point of the ring (the ring moves little between frames, so the same angle is the same spot).
+				// Smooth the cursor point; draw the rings in one flat plane so terrain relief cannot warp them.
 				static bool s_have = false;
-				static float s_bx = 0, s_by = 0, s_rz[73], s_cz = 0;
+				static float s_bx = 0, s_by = 0;
 				if (s_have && std::hypot(bx - s_bx, by - s_by) < 60.f) { bx = s_bx + (bx - s_bx) * 0.5f; by = s_by + (by - s_by) * 0.5f; }
 				else s_have = false;   // first frame or a jump: no history to blend with
-				const bool blend = s_have && std::hypot(bx - s_bx, by - s_by) < 25.f;
-				const float R = GetRadius();
-				ImVec2 ring[73];
-				float rz[73]; bool rk[73];
-				for (int k = 0; k <= 72; ++k) {   // terrain height under each point of the circle; unknown or wild heights do not make spikes
-					const float a = 6.2831853f * k / 72.f;
-					const float rx = bx + R * std::cos(a), ry = by + R * std::sin(a);
-					rk[k] = !(haveBounds && (rx < bnd[0] || rx > bnd[2] || ry < bnd[1] || ry > bnd[3])) && TerrainHeightRobust(rx, ry, &rz[k]);
-					if (rk[k] && depth) { float zs; if (DepthSurfaceZ(*depth, rx, ry, rz[k], 60.f, &zs)) rz[k] = zs; }   // prefer the height the depth capture itself shows
+				const float radii[] = { RingRadius(g_overlayInner), RingRadius(g_overlayOuter) };
+				const float ringZ = cam.tz;
+				for (int ri = 0; ri < 2; ++ri) {
+					const float R = radii[ri];
+					ImVec2 ring[73];
+					bool projected = true;
+					for (int k = 0; k <= 72; ++k) {
+						const float a = 6.2831853f * k / 72.f;
+						if (!pr.Project(bx + R * std::cos(a), by + R * std::sin(a), ringZ, ring[k])
+							|| !std::isfinite(ring[k].x) || !std::isfinite(ring[k].y)) projected = false;
+					}
+					if (!g_menuBlocksMap && projected) {
+						const ImU32 color = ri == 0 ? IM_COL32(255, 255, 255, 230) : IM_COL32(255, 255, 255, 145);
+						dl->AddPolyline(ring, 73, color, ImDrawFlags_None, ri == 0 ? 2.f : 1.5f);
+					}
 				}
-				float zs5[73]; float zsum = 0; int zn = 0;
-				for (int k = 0; k <= 72; ++k) {   // median of 5 neighbouring points along the circle, then a blend with the previous frame
-					if (!rk[k]) continue;
-					float v[5]; int n = 0;
-					for (int d = -2; d <= 2; ++d) { const int q = k + d; if (q >= 0 && q <= 72 && rk[q]) v[n++] = rz[q]; }
-					std::sort(v, v + n);
-					float z = v[n / 2];
-					if (blend) z = s_rz[k] + (z - s_rz[k]) * 0.3f;
-					zs5[k] = z; s_rz[k] = z; zsum += z; ++zn;
-				}
-				int nr = 0;
-				for (int k = 0; k <= 72; ++k) {
-					if (!rk[k]) continue;
-					const float a = 6.2831853f * k / 72.f;
-					if (pr.Project(bx + R * std::cos(a), by + R * std::sin(a), zs5[k], ring[nr])) ++nr;
-				}
-				if (nr > 2 && !g_menuBlocksMap) dl->AddPolyline(ring, nr, IM_COL32(255, 255, 255, 230), ImDrawFlags_None, 2.f);   // not over a prompt
-				// the crosshair sits at the mean height of the ring, smoothed in the same way
-				float cz = zn ? zsum / zn : TerrainHeightAt(bx, by, cam.tz);
-				if (blend) cz = s_cz + (cz - s_cz) * 0.3f;
-				s_cz = cz; s_bx = bx; s_by = by; s_have = true;
+				// Keep the crosshair at the same fixed map-plane height as the rings.
+				s_bx = bx; s_by = by; s_have = true;
 				ImVec2 ctr;
-				if (!g_menuBlocksMap && pr.Project(bx, by, cz, ctr)) {
+				if (!g_menuBlocksMap && pr.Project(bx, by, ringZ, ctr)) {
 					dl->AddLine(ImVec2(ctr.x - 9, ctr.y), ImVec2(ctr.x + 9, ctr.y), IM_COL32(255, 255, 255, 230), 2.f);
 					dl->AddLine(ImVec2(ctr.x, ctr.y - 9), ImVec2(ctr.x, ctr.y + 9), IM_COL32(255, 255, 255, 230), 2.f);
 				}
@@ -855,6 +883,9 @@ namespace rs
 				if (SUCCEEDED(sc->QueryInterface(IID_PPV_ARGS(&sc3)))) {
 					DXGI_SWAP_CHAIN_DESC d{};
 					sc3->GetDesc(&d);
+					RECT client{};
+					if (g_hwnd) GetClientRect(g_hwnd, &client);
+					Log("overlay: resize probe %s; swapchain %ux%u, client %ldx%ld", ResolutionProbeLabel(d.BufferDesc.Width, d.BufferDesc.Height), d.BufferDesc.Width, d.BufferDesc.Height, client.right - client.left, client.bottom - client.top);
 					if (d.BufferCount != g_rtvHeap->GetDesc().NumDescriptors) { g_failed = true; Log("overlay: buffer count changed, disabled"); }
 					else if (!CreateFrames(sc3, d.BufferCount)) { g_failed = true; Log("overlay: recreate frames failed, disabled"); ReleaseFrames(); }
 					sc3->Release();

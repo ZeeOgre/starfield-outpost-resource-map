@@ -4,6 +4,10 @@
 
 namespace rs
 {
+	// Starfield.esm: OutpostBuildAreaRadius (AVIF 0x63FC5) on OutpostBeaconActivator (0x2C60E9) is 150 m.
+	// No supported dynamic beacon AV path is available; use this verified base-game fallback for ring sentinel -1.
+	inline constexpr float kOutpostBeaconBuildRadius = 150.f;
+
 	struct ResourceLine
 	{
 		std::string name;       // e.g. "Iron"

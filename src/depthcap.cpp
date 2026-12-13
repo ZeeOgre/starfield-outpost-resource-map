@@ -51,6 +51,27 @@ namespace rs
 		// ======================= tracking of depth textures =======================
 		struct DInfo { UINT64 w{}; UINT h{}; DXGI_FORMAT fmt{}; };
 
+		struct ResolutionProbe { const char* label; UINT w, h; };
+		constexpr ResolutionProbe kResolutionProbes[] = {
+			{ "3840x1440", 3840, 1440 },
+			{ "5120x1440", 5120, 1440 },
+			{ "3840x2160", 3840, 2160 },
+			{ "5120x2160", 5120, 2160 },
+		};
+
+		void LogResolutionProbe(UINT64 w, UINT h)
+		{
+			constexpr UINT scales[] = { 1, 2, 4 };
+			for (const auto& probe : kResolutionProbes) {
+				for (UINT scale : scales) {
+					if (w == probe.w / scale && h == probe.h / scale) {
+						Log("depth probe: observed candidate texture %llux%u matches %s target dimensions at 1/%u scale (not evidence of active output mode)", static_cast<unsigned long long>(w), h, probe.label, scale);
+						return;
+					}
+				}
+			}
+		}
+
 		std::mutex                                   g_mu;          // guards g_info / g_held
 		std::unordered_map<ID3D12Resource*, DInfo>   g_info;
 		std::deque<ID3D12Resource*>                  g_held;        // AddRef'd, newest at the back
@@ -67,7 +88,9 @@ namespace rs
 		// Only the scene depth buffer matters: depth+stencil, at least 640 wide, single sampled.
 		inline bool DepthLike(const D3D12_RESOURCE_DESC* d)
 		{
-			if (d->Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || d->Width < 640 || d->Height < 360 || d->Width > 4096 || d->SampleDesc.Count > 1) return false;
+			constexpr UINT64 kMaxDepthPixels = 16ull * 1024ull * 1024ull;
+			if (d->Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || d->Width < 640 || d->Height < 360 || d->Width > 8192 || d->Height > 4320 || d->SampleDesc.Count > 1) return false;
+			if (d->Width * d->Height > kMaxDepthPixels) return false;
 			if (d->Format == DXGI_FORMAT_D32_FLOAT_S8X24_UINT) return true;
 			return d->Format == DXGI_FORMAT_R32G8X24_TYPELESS && (d->Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0;
 		}
@@ -76,6 +99,7 @@ namespace rs
 		{
 			if (!out || !d || !DepthLike(d)) return;   // the common case (almost every texture) returns right here
 			auto* r = static_cast<ID3D12Resource*>(out);
+			LogResolutionProbe(d->Width, d->Height);
 			std::lock_guard g(g_mu);
 			g_info[r] = { d->Width, d->Height, d->Format };
 			r->AddRef();
@@ -153,6 +177,7 @@ namespace rs
 
 		ID3D12Resource*                      g_sel = nullptr;     // guarded by g_selMu
 		std::unordered_set<ID3D12Resource*>  g_bad;
+		std::unordered_map<ID3D12Resource*, DWORD> g_retryAt;      // transiently empty buffers are retried after a short cooldown
 		ID3D12Resource*                      g_newestSeen = nullptr;
 		std::mutex                           g_selMu;
 
@@ -197,11 +222,18 @@ namespace rs
 			auto reject = [&](const char* why) {
 				std::lock_guard g(g_selMu);
 				g_bad.insert(j.cand);
+				g_retryAt.erase(j.cand);
 				if (g_sel == j.cand) g_sel = nullptr;
 				Log("depth height: candidate %dx%d rejected: %s", w, h, why);
 			};
-			if (nzfrac < 0.03) { if (!already) reject("almost no depth data"); return; }
-			if (!already && centerD <= 0) return;   // cannot validate a new candidate while the map centre is over empty space; retry later
+			auto defer = [&](const char* why) {
+				std::lock_guard g(g_selMu);
+				g_retryAt[j.cand] = GetTickCount() + 1000;
+				if (g_sel == j.cand) g_sel = nullptr;
+				Log("depth height: candidate %dx%d deferred: %s", w, h, why);
+			};
+			if (nzfrac < 0.03) { defer("almost no depth data yet"); return; }
+			if (!already && centerD <= 0) { defer("map centre has no terrain depth yet"); return; }
 
 			// ---- exact inversion with the game's own view-projection rows
 			//   x_c = r0.W, y_c = r1.W, z_c = r2.W, w_c = r3.W (= view-space depth), r2 = lambda*r3 + mu
@@ -338,7 +370,7 @@ namespace rs
 	}
 
 	// The terrain height at x,y as the depth capture sees it: the z where the vertical line through (x,y) meets the visible surface. Found by bisection
-	// around zGuess (within +/- ange metres). More exact than the height grid where that is sparse (far, steeply foreshortened ground). False when the
+	// around zGuess (within +/- range metres). More exact than the height grid where that is sparse (far, steeply foreshortened ground). False when the
 	// capture does not cover the spot or the surface is not inside the bracket.
 	bool DepthSurfaceZ(const DepthView& v, float x, float y, float zGuess, float range, float* z)
 	{
@@ -468,9 +500,15 @@ namespace rs
 		ID3D12Resource* pick = nullptr;
 		{
 			std::lock_guard g(g_selMu);
-			if (cands.front().first != g_newestSeen) { g_newestSeen = cands.front().first; g_bad.clear(); }   // a new texture appeared: re-evaluate
+			if (cands.front().first != g_newestSeen) { g_newestSeen = cands.front().first; g_bad.clear(); g_retryAt.clear(); }   // a new texture appeared: re-evaluate
 			if (g_sel) for (auto& c : cands) if (c.first == g_sel) pick = c.first;
-			if (!pick) for (auto& c : cands) if (!g_bad.count(c.first)) { pick = c.first; break; }
+			if (!pick) for (auto& c : cands) {
+				if (g_bad.count(c.first)) continue;
+				auto retry = g_retryAt.find(c.first);
+				if (retry != g_retryAt.end() && static_cast<LONG>(GetTickCount() - retry->second) < 0) continue;
+				pick = c.first;
+				break;
+			}
 		}
 		if (!pick) return;
 		{   // take our own reference while the texture is still tracked, so the game thread cannot free it under us

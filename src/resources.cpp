@@ -43,7 +43,7 @@ namespace rs
 		GetPlanetFn    g_getPlanet = nullptr;
 		FreeFn         g_free = nullptr;
 
-		float g_radius = 150.f;   // OutpostBuildAreaRadius of the beacon (Starfield.esm: OutpostBeaconActivator = 150)
+		float g_radius = kOutpostBeaconBuildRadius;   // OutpostBuildAreaRadius on the base-game beacon
 		float g_spacing = 9.f;   // sample spacing of the outpost-area job (about 870 points for a 150 m circle)
 		std::mutex g_lock;
 		Snapshot   g_latest;      // written on the game thread (or render thread fallback)
