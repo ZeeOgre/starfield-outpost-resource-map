@@ -496,8 +496,17 @@ namespace rs
 			ImGui::Dummy(ImVec2(S, S));
 			char vd[24]; FmtDist(vd, sizeof(vd), half);
 			ImGui::TextDisabled("%s   view +/-%s%s", mv.filter >= 0 ? mv.filterName.c_str() : "all resources", vd, mv.scanning ? "   scanning..." : "");
-			float playerXYZ[3]{};
-			if (GetPlayerPos(playerXYZ)) ImGui::TextDisabled("Player Cell XYZ: %.1f, %.1f, %.1f m", playerXYZ[0], playerXYZ[1], playerXYZ[2]);
+			static float playerXYZ[3]{};
+			static bool playerXYZValid = false, playerXYZSampled = false;
+			static DWORD playerXYZTick = 0;
+			static int playerXYZGeneration = -1;
+			const DWORD coordinateNow = GetTickCount();
+			const int coordinateGeneration = MapGeneration();
+			if (!playerXYZSampled || coordinateGeneration != playerXYZGeneration || coordinateNow - playerXYZTick >= 1000) {
+				playerXYZTick = coordinateNow; playerXYZGeneration = coordinateGeneration; playerXYZSampled = true;
+				playerXYZValid = GetPlayerPos(playerXYZ);
+			}
+			if (playerXYZValid) ImGui::TextDisabled("Player Cell XYZ: %.1f, %.1f, %.1f m", playerXYZ[0], playerXYZ[1], playerXYZ[2]);
 			else ImGui::TextDisabled("Player Cell XYZ: unavailable");
 			ImGui::EndGroup();
 			ImGui::SameLine();
@@ -853,14 +862,22 @@ namespace rs
 				snprintf(hd, sizeof(hd), "Build at the +%s", known < 0.95f ? "  scanning..." : "");
 				dl->AddText(ImVec2(lx, y2), IM_COL32(255, 255, 255, 230), hd);
 				y2 += 22.f;
-				char coordinates[112];
-				snprintf(coordinates, sizeof(coordinates), "Cell XY: %.1f, %.1f m", bx, by);
-				dl->AddText(ImVec2(lx, y2), IM_COL32(210, 210, 210, 230), coordinates);
+				static char selectedXY[112] = "Cell XY: unavailable", selectedZ[112] = "Cell Ground Z: unavailable";
+				static DWORD coordinateTick = 0, coordinateFrame = 0;
+				static int coordinateGeneration = -1;
+				static bool coordinateSampled = false;
+				const int generation = MapGeneration();
+				if (!coordinateSampled || generation != coordinateGeneration || tickNow - coordinateTick >= 1000 || tickNow - coordinateFrame >= 500) {
+					coordinateTick = tickNow; coordinateGeneration = generation; coordinateSampled = true;
+					snprintf(selectedXY, sizeof(selectedXY), "Cell XY: %.1f, %.1f m", bx, by);
+					float z = 0;
+					if (TerrainHeightRobust(bx, by, &z)) snprintf(selectedZ, sizeof(selectedZ), "Cell Ground Z: %.1f m", z);
+					else snprintf(selectedZ, sizeof(selectedZ), "Cell Ground Z: unavailable");
+				}
+				coordinateFrame = tickNow;
+				dl->AddText(ImVec2(lx, y2), IM_COL32(210, 210, 210, 230), selectedXY);
 				y2 += 20.f;
-				float selectedZ = 0;
-				if (TerrainHeightRobust(bx, by, &selectedZ)) snprintf(coordinates, sizeof(coordinates), "Cell Ground Z: %.1f m", selectedZ);
-				else snprintf(coordinates, sizeof(coordinates), "Cell Ground Z: unavailable");
-				dl->AddText(ImVec2(lx, y2), IM_COL32(210, 210, 210, 230), coordinates);
+				dl->AddText(ImVec2(lx, y2), IM_COL32(210, 210, 210, 230), selectedZ);
 				y2 += 20.f;
 				if (area.empty()) dl->AddText(ImVec2(lx, y2), IM_COL32(200, 200, 200, 220), "no resources found");
 				for (auto& e3 : area) {

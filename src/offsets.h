@@ -23,6 +23,13 @@ namespace rs::off
 	// Optional palette read: validate BGSResource RTTI, resource EDID, and finite RGB channels in [0,1].
 	constexpr int kResourceSurfaceColor = 0xD8;
 
+	// Current-worldspace biome diagnostic only; source CommonLibSF revision 9caec209:
+	// TESObjectREFR parentCell B0, TESObjectCELL cellWorldspace 118, TESWorldSpace biome 2B0.
+	// BGSBiome BGSEditorID 70 (string pointer +8), TESFullName 30 (localized string +8).
+	// Each object is RTTI-checked; no arbitrary-point biome lookup is implied.
+	constexpr int kRefParentCell = 0xB0, kCellWorldspace = 0x118, kWorldspaceBiome = 0x2B0;
+	constexpr int kBiomeEditorIdStr = 0x78, kBiomeFullNameStr = 0x38;
+
 	// --- BSFixedString pool entry (engine string pool): flags, indirection pointer, characters
 	// Found by reverse engineering (not in CommonLibSF). Run-time check: bounded reads, empty string on any failure.
 	constexpr int kPoolFlags = 0x14, kPoolIndirect = 0x08, kPoolChars = 0x18;

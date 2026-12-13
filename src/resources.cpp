@@ -102,6 +102,50 @@ namespace rs
 			return buf;
 		}
 
+		// Read-only diagnostic candidate. A worldspace's biome need not be the biome at
+		// every coordinate, so do not expose it as a verified player/tile biome yet.
+		void ProbeWorldspaceBiome()
+		{
+			if (!VerboseLogsEnabled() || !g_haveTask) return;
+			static DWORD lastPoll = 0;
+			const DWORD now = GetTickCount();
+			if (lastPoll && now - lastPoll < 1000) return;
+			lastPoll = now;
+			std::uintptr_t cell = 0, world = 0, biome = 0, namePtr = 0, editorPtr = 0;
+			std::uint32_t cellId = 0, biomeId = 0;
+			char type[96]{};
+			const char* reason = "player unavailable";
+			bool ready = false;
+			std::string name, editor;
+			static std::uintptr_t cachedCell = 0, cachedWorld = 0;
+			static std::uint32_t cachedCellId = 0;
+			static int cachedGeneration = -1;
+			const int generation = MapGeneration();
+			const auto player = GetPlayer();
+			if (player && Rd(player + off::kRefParentCell, cell) && cell && addr::RttiNameOf(cell, type, sizeof(type)) && std::strcmp(type, ".?AVTESObjectCELL@@") == 0 && Rd(cell + off::kFormId, cellId)) {
+				reason = "cell worldspace unavailable or type mismatch";
+				if (Rd(cell + off::kCellWorldspace, world) && world && addr::RttiNameOf(world, type, sizeof(type)) && std::strcmp(type, ".?AVTESWorldSpace@@") == 0) {
+					if (cachedCell == cell && cachedCellId == cellId && cachedWorld == world && cachedGeneration == generation) return;
+					reason = "worldspace biome unavailable or type mismatch";
+					if (Rd(world + off::kWorldspaceBiome, biome) && biome && addr::RttiNameOf(biome, type, sizeof(type)) && std::strcmp(type, ".?AVBGSBiome@@") == 0 && Rd(biome + off::kFormId, biomeId)) {
+						if (Rd(biome + off::kBiomeEditorIdStr, editorPtr)) editor = PoolString(editorPtr);
+						if (Rd(biome + off::kBiomeFullNameStr, namePtr)) name = PoolString(namePtr);
+						if (name.rfind("<ID=", 0) == 0) { const auto end = name.find('>'); if (end != std::string::npos) name.erase(0, end + 1); }
+						ready = !editor.empty() || !name.empty();
+						reason = ready ? "candidate read; biome-at-player still unverified" : "biome strings unavailable";
+					}
+				}
+			} else if (player) reason = "parent cell unavailable or type mismatch";
+			if (ready) { cachedCell = cell; cachedCellId = cellId; cachedWorld = world; cachedGeneration = generation; }
+			else { cachedCell = cachedWorld = 0; cachedGeneration = -1; }
+			std::string report = std::to_string(cellId) + ":" + std::to_string(biomeId) + ":" + name + ":" + editor + ":" + reason;
+			static std::string lastReport;
+			if (report != lastReport) {
+				RS_VERBOSE_LOG("biome probe: cell=%08X biome=%08X name='%s' editor='%s' generation=%d result=%s; worldspace metadata only, not per-point classification", cellId, biomeId, name.c_str(), editor.c_str(), generation, reason);
+				lastReport = std::move(report);
+			}
+		}
+
 		// ---------- raw engine calls (POD only, SEH protected) ----------
 		int Prepare(std::uintptr_t player, std::uintptr_t G, int* planetIdOut, std::uintptr_t* mgrOut, const char** why)
 		{
@@ -552,6 +596,7 @@ namespace rs
 				}
 			}
 			if (!g_wantArea.load(std::memory_order_relaxed) && !g_wantMap.load(std::memory_order_relaxed)) return;   // nothing is shown: do no work
+			ProbeWorldspaceBiome(); // once-second identity check; successful metadata cached by cell/world/generation
 			if (g_wantMap.load(std::memory_order_relaxed)) MapFrame();
 			const DWORD now = GetTickCount();
 			if (!g_job.active) {
