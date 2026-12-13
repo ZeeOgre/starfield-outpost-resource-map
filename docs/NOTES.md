@@ -180,3 +180,8 @@ The settings save path preserves all five values when visibility or zoom changes
 - xEdit's Starfield PRPS definition documents Actor Value, Value and optional Curve Table: https://github.com/TES5Edit/TES5Edit/blob/dev-4.1.5/Core/wbDefinitionsSF1.pas
 - Reads run every two seconds on the existing game-thread task; render code consumes a mutex-protected snapshot. Without a task tick, rendering keeps the explicit unavailable fallback. The 150m resource scan is unchanged.
 - This source-backed native reader has not been built or validated in-game during implementation; success must be confirmed by the live-property-sheet log and comparison to the loaded override. No tests were added or run.
+
+### User runtime observation, 2026-12-13
+- Startup at 12:00:55 reports swapchain/backbuffer/client all 5120x1440. At 12:01:38, transient 2560x720 candidates are deferred, then a 2560x720 buffer is accepted with 100% depth coverage and 100,614 height cells updated. At 12:03:33 another capture is accepted with 99% coverage. The user reports the map working in this run.
+- This validates capture initialization for that exact output/run; it does not prove all ultrawide modes are fixed. The earlier 5120x1409 session had no accepted capture and its cause is unresolved. The other target modes and resize recovery remain unverified.
+- This session predates the native beacon-radius reader; it is not validation of that reader.
