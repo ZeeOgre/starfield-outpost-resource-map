@@ -1,0 +1,115 @@
+// Sources: CommonLibSF 9caec209, TESForm::LookupByID (ID 86125), BGSPropertySheet,
+// BSTArray and BSTTuple3<TESForm*, TESForm*, SharedVal>. Use MSVC RTTI base descriptors
+// to locate the property component: TESObjectACTI offset comments in that revision are stale.
+#include "beacon.h"
+#include "addr.h"
+#include "log.h"
+#include "offsets.h"
+#include <windows.h>
+#include <cstdint>
+#include <cstring>
+#include <cmath>
+#include <mutex>
+
+namespace rs
+{
+    namespace
+    {
+        std::mutex s_mutex;
+        BeaconRadius s_radius;
+        constexpr std::uint32_t kBeacon = 0x2C60E9, kRadiusAV = 0x63FC5;
+        struct Property { std::uintptr_t av, curve; float value; std::uint32_t padding; };
+        static_assert(sizeof(Property) == 24);
+        struct PropertyArray { std::uint32_t size, capacity; Property* data; };
+        static_assert(sizeof(PropertyArray) == 16);
+
+        // MSVC x64 RTTI: image-relative descriptors and non-virtual PMD member displacement.
+        // No probing for a plausible game-field offset. Reject virtual bases and invalid metadata.
+        std::uintptr_t PropertySheet(std::uintptr_t form, std::uintptr_t image)
+        {
+            const auto vt = *reinterpret_cast<const std::uintptr_t*>(form);
+            const auto col = *reinterpret_cast<const std::uintptr_t*>(vt - sizeof(void*));
+            const auto* c = reinterpret_cast<const std::uint32_t*>(col);
+            if (c[0] != 1 || c[1] != 0 || image + c[5] != col) return 0;
+            const auto* hierarchy = reinterpret_cast<const std::uint32_t*>(image + c[4]);
+            if (hierarchy[2] == 0 || hierarchy[2] > 256) return 0;
+            const auto* bases = reinterpret_cast<const std::uint32_t*>(image + hierarchy[3]);
+            for (std::uint32_t i = 0; i < hierarchy[2]; ++i) {
+                const auto* b = reinterpret_cast<const std::int32_t*>(image + bases[i]);
+                const char* name = reinterpret_cast<const char*>(image + static_cast<std::uint32_t>(b[0]) + 16);
+                if (std::strncmp(name, ".?AVBGSPropertySheet@@", 22) != 0) continue;
+                if (b[3] != -1 || b[2] < 0 || b[2] > 4096) return 0;
+                return form + b[2];
+            }
+            return 0;
+        }
+
+        const char* ReadRadius(float* radius)
+        {
+            __try {
+                const auto address = addr::Resolve(addr::LookupForm);
+                if (!address) return "form lookup unavailable";
+                MEMORY_BASIC_INFORMATION mbi{};
+                if (!VirtualQuery(reinterpret_cast<void*>(address), &mbi, sizeof(mbi)) || mbi.State != MEM_COMMIT
+                    || !(mbi.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)))
+                    return "form lookup is not executable";
+                using Lookup = std::uintptr_t (*)(std::uint32_t);
+                const auto lookup = reinterpret_cast<Lookup>(address);
+                const auto beacon = lookup(kBeacon), av = lookup(kRadiusAV);
+                if (!beacon || !av) return "beacon or AVIF not loaded";
+                if (*reinterpret_cast<const std::uint32_t*>(beacon + off::kFormId) != kBeacon
+                    || *reinterpret_cast<const std::uint32_t*>(av + off::kFormId) != kRadiusAV)
+                    return "form lookup identity mismatch";
+                char name[96]{};
+                if (!addr::RttiNameOf(beacon, name, sizeof(name)) || std::strcmp(name, ".?AVTESObjectACTI@@"))
+                    return "beacon is not TESObjectACTI";
+                if (!addr::RttiNameOf(av, name, sizeof(name)) || std::strcmp(name, ".?AVActorValueInfo@@"))
+                    return "radius is not ActorValueInfo";
+                const auto sheet = PropertySheet(beacon, reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr)));
+                if (!sheet) return "property component unavailable";
+                const auto array = *reinterpret_cast<const PropertyArray* const*>(sheet + sizeof(void*));
+                if (!array || !array->data || array->size > array->capacity || array->capacity > 4096)
+                    return "property array unavailable or invalid";
+                bool found = false;
+                for (std::uint32_t i = 0; i < array->size; ++i) {
+                    const Property& p = array->data[i];
+                    if (p.av != av) continue;
+                    if (found) return "duplicate radius property";
+                    if (p.curve) return "curve-backed radius unsupported";
+                    if (!std::isfinite(p.value) || p.value <= 0.f) return "invalid radius property value";
+                    *radius = p.value;
+                    found = true;
+                }
+                return found ? nullptr : "radius property missing";
+            } __except (EXCEPTION_EXECUTE_HANDLER) { return "guarded native read fault"; }
+        }
+    }
+
+    BeaconRadius GetBeaconRadius()
+    {
+        std::lock_guard lock(s_mutex);
+        return s_radius;
+    }
+
+    void RefreshBeaconRadius()
+    {
+        static DWORD last = 0;
+        static bool logged = false;
+        static char lastReason[96]{};
+        const DWORD now = GetTickCount();
+        if (logged && now - last < 2000) return;
+        last = now;
+        BeaconRadius next;
+        const char* reason = ReadRadius(&next.metres);
+        next.live = reason == nullptr;
+        if (!next.live) next.metres = 250.f;
+        std::lock_guard lock(s_mutex);
+        if (!logged || next.live != s_radius.live || next.metres != s_radius.metres || std::strcmp(lastReason, reason ? reason : "")) {
+            Log("beacon radius: ACTI %08X AVIF %08X source=%s radius=%gm reason=%s (loaded base record; no placed reference)",
+                kBeacon, kRadiusAV, next.live ? "live-property-sheet" : "fallback", next.metres, reason ? reason : "read succeeded");
+            std::strncpy(lastReason, reason ? reason : "", sizeof(lastReason) - 1);
+            logged = true;
+        }
+        s_radius = next;
+    }
+}

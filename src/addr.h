@@ -10,6 +10,7 @@ namespace rs::addr
 {
 	enum Id : std::uint32_t
 	{
+		LookupForm       = 86125,    // CommonLibSF TESForm::LookupByID
 		QueryAt          = 51930,    // resource lookup: queryAt(mgr, pos, out)
 		GetPlanet        = 52188,    // getPlanet(ref, planetId*, other*)
 		Free             = 37286,    // engine free(unused, ptr)

@@ -4,6 +4,7 @@
 //   queryAt(mgr, const float* pos, Vec* out)  -> appends BGSResource* for that spot; free(unused, p) frees the returned buffer
 //   getPlanet(ref, int* planetId, int* other)
 #include "resources.h"
+#include "beacon.h"
 #include "log.h"
 #include "addr.h"
 #include "offsets.h"
@@ -588,7 +589,7 @@ namespace rs
 		struct ITask { virtual void Run() = 0; virtual void Destroy() = 0; };
 		struct TickTask : ITask
 		{
-			void Run() override { g_stepTick = GetTickCount(); Step(); }
+			void Run() override { g_stepTick = GetTickCount(); RefreshBeaconRadius(); Step(); }
 			void Destroy() override {}
 		};
 		TickTask g_task;
@@ -648,7 +649,10 @@ namespace rs
 				Log("resources: running on main-thread task");
 			}
 		}
-		if (!g_haveTask) Log("resources: no task interface, falling back to render thread");
+		if (!g_haveTask) {
+			Log("resources: no task interface, falling back to render thread");
+			Log("beacon radius: live read unavailable without game-thread task; outer -1 fallback=250m yellow");
+		}
 	}
 
 	void ResourcesTick() { g_task.Run(); }

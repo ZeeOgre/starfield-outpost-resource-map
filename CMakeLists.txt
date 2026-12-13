@@ -8,6 +8,7 @@ set(DEPS "${CMAKE_CURRENT_SOURCE_DIR}/../deps" CACHE PATH "Folder holding imgui 
 
 # Everything except the SFSE entry point; shared by the release plugin and the hot-reload core
 set(CORE_SOURCES
+  src/beacon.cpp
   src/addr.cpp
   src/camera.cpp
   src/keybinds.cpp

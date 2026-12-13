@@ -149,16 +149,20 @@ overlayOuterRing=250
 miniMapZoom=100
 ```
 
-Ring values accept positive finite metres or `-1` to follow the outpost beacon radius. Invalid values retain the default (or the previous valid value
-if a key is repeated). The beacon fallback is the verified base-game 150m value: `OutpostBuildAreaRadius` (AVIF `0x63FC5`) on
-`OutpostBeaconActivator` (`0x2C60E9`). There is no supported dynamic read in this plugin, so changes made by other mods are not detected.
-`WorkshopRestrictedBuildRadius` (AVIF `0x6CA31`, WRBR) is a different value and is not used.
+Ring values accept positive finite metres or -1. Inner -1 means the verified vanilla 150m baseline.
+Outer -1 attempts a native read of OutpostBuildAreaRadius (AVIF 0x63FC5) from the loaded OutpostBeaconActivator
+base record (0x2C60E9), including loaded overrides, without placing an outpost. If unavailable, outer -1 uses 250m and stays yellow.
+A successful read makes any matching display radius green; different radii are yellow. Green is drawn last when rings overlap.
+With a live value of 250m, inner -1 is 150m yellow and outer -1 is 250m green. With a live value of 150m,
+inner -1 is green and a manually set 250m outer ring is yellow. On read failure all rings are yellow: no live match is claimed.
+Invalid settings retain the default or previous valid value. WorkshopRestrictedBuildRadius (AVIF 0x6CA31 / WRBR) is not used.
+The log reports the read result or fallback reason and each ring's configured value, resolved radius, source, and color when they change.
+This reads the loaded base record, not reference-specific modifiers on a placed beacon. Curve-backed properties are unsupported.
 
 Both maps show inner and outer rings around the candidate build point: the player on the mini map, the cursor-ground point on the Surface Map
 (map centre when unavailable). Surface Map rings and their centre marker share one flat plane at the map target height; terrain does not warp them.
 These settings affect displayed rings only; the resource scan/panel and "Build at the +" summary still use 150m.
 The default mini map zoom is a 100m half-width (200m-wide span), centred on the player. An explicitly saved zoom is honored (60-600m half-width).
-Either inner or outer ring may use -1. Rings matching the verified 150m beacon fallback are green; other radii are yellow.
 The settings save path preserves all five values when visibility or zoom changes. Key bindings remain in `controls.ini`.
 
 ## Resolution diagnostics and transient depth candidates
@@ -168,3 +172,11 @@ The settings save path preserves all five values when visibility or zoom changes
 - Candidates allow dimensions from 640x360 through 8192x4320, with a 16 Mi-pixel ceiling, single sampling and the existing depth/stencil format checks. The existing held-texture count and memory budgets remain.
 - Almost-empty captures and candidates missing centre terrain depth are deferred for 1000ms instead of permanently rejected, allowing streaming terrain to arrive and other candidates to be tried. Camera-model mismatches still reject new candidates.
 - These are diagnostics and candidate/retry improvements, not evidence that an ultrawide rendering bug is fixed. None of the four target output modes was observed or validated during this change; no game runtime validation or tests were performed.
+
+### Native beacon read implementation and validation limits
+- CommonLibSF revision 9caec209f0a3662dbaa94baeeadc37b6aba7a42b documents TESForm::LookupByID (Address Library ID 86125), BGSPropertySheet, BSTArray and BSTTuple3<TESForm*, TESForm*, SharedVal>.
+- Source: https://github.com/Starfield-Reverse-Engineering/CommonLibSF/tree/9caec209f0a3662dbaa94baeeadc37b6aba7a42b/include/RE
+- The property component is located through the MSVC x64 RTTI base-class descriptors, rather than the stale TESObjectACTI field-offset comments. Reads validate returned form IDs/classes, non-virtual component metadata, array bounds, the exact AVIF pointer, no curve, a unique entry and a positive finite float. Faults fail closed.
+- xEdit's Starfield PRPS definition documents Actor Value, Value and optional Curve Table: https://github.com/TES5Edit/TES5Edit/blob/dev-4.1.5/Core/wbDefinitionsSF1.pas
+- Reads run every two seconds on the existing game-thread task; render code consumes a mutex-protected snapshot. Without a task tick, rendering keeps the explicit unavailable fallback. The 150m resource scan is unchanged.
+- This source-backed native reader has not been built or validated in-game during implementation; success must be confirmed by the live-property-sheet log and comparison to the loaded override. No tests were added or run.

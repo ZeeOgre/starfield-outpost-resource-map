@@ -1,5 +1,6 @@
 #include "overlay.h"
 #include "resources.h"
+#include "beacon.h"
 #include "surfacemap.h"
 #include "camera.h"
 #include "depthcap.h"
@@ -97,11 +98,42 @@ namespace rs
 			value = v;
 			return true;
 		}
-		float RingRadius(float configured) { return configured == -1.f ? kOutpostBeaconBuildRadius : configured; }
+		BeaconRadius g_beaconRadius;
+		float RingRadius(float configured, bool outer)
+		{
+			return configured == -1.f ? (outer ? g_beaconRadius.metres : kOutpostBeaconBuildRadius) : configured;
+		}
+		bool MatchesBeacon(float radius)
+		{
+			return g_beaconRadius.live && std::fabs(radius - g_beaconRadius.metres) < 0.01f;
+		}
 		ImU32 RingColor(float radius, int alpha)
 		{
-			return std::fabs(radius - kOutpostBeaconBuildRadius) < 0.01f
-				? IM_COL32(70, 230, 90, alpha) : IM_COL32(255, 220, 60, alpha);
+			return MatchesBeacon(radius) ? IM_COL32(70, 230, 90, alpha) : IM_COL32(255, 220, 60, alpha);
+		}
+		void RefreshRingState()
+		{
+			const BeaconRadius current = GetBeaconRadius();
+			static bool logged = false;
+			static Settings previous;
+			const Settings settings = CurrentSettings();
+			if (!logged || current.live != g_beaconRadius.live || current.metres != g_beaconRadius.metres
+				|| settings.miniInner != previous.miniInner || settings.miniOuter != previous.miniOuter
+				|| settings.overlayInner != previous.overlayInner || settings.overlayOuter != previous.overlayOuter) {
+				g_beaconRadius = current;
+				auto logRing = [&](const char* name, float configured, bool outer) {
+					const float radius = RingRadius(configured, outer);
+					const char* source = configured != -1.f ? "configured" : !outer ? "vanilla-baseline"
+						: current.live ? "live-beacon-base-record" : "fallback-read-unavailable";
+					Log("rings: %s configured=%g resolved=%gm source=%s color=%s", name, configured, radius, source,
+						MatchesBeacon(radius) ? "green" : "yellow");
+				};
+				logRing("miniMapInnerRing", settings.miniInner, false);
+				logRing("miniMapOuterRing", settings.miniOuter, true);
+				logRing("overlayInnerRing", settings.overlayInner, false);
+				logRing("overlayOuterRing", settings.overlayOuter, true);
+				previous = settings; logged = true;
+			}
 		}
 
 		void LoadSettings()
@@ -346,6 +378,7 @@ namespace rs
 
 		void DrawUI()
 		{
+			RefreshRingState();
 			UpdateMenus();
 			{
 				const bool smOpen = SurfaceMapOpen();
@@ -431,8 +464,9 @@ namespace rs
 			}
 			// Configured display radii, centred on the player.
 			{
-				const float rings[] = { RingRadius(g_miniInner), RingRadius(g_miniOuter) };
-				for (int i = 0; i < 2; ++i) {
+				const float rings[] = { RingRadius(g_miniInner, false), RingRadius(g_miniOuter, true) };
+				for (int pass = 0; pass < 2; ++pass) {
+					const int i = MatchesBeacon(rings[0]) ? 1 - pass : pass; // green last when coincident
 					const float r = rings[i], rp = r * ppm;
 					if (!std::isfinite(rp) || rp > S * 1.5f) continue; // wholly outside the clipped mini map
 					const ImU32 color = RingColor(r, 220);
@@ -694,9 +728,10 @@ namespace rs
 				static float s_bx = 0, s_by = 0;
 				if (s_have && std::hypot(bx - s_bx, by - s_by) < 60.f) { bx = s_bx + (bx - s_bx) * 0.5f; by = s_by + (by - s_by) * 0.5f; }
 				else s_have = false;   // first frame or a jump: no history to blend with
-				const float radii[] = { RingRadius(g_overlayInner), RingRadius(g_overlayOuter) };
+				const float radii[] = { RingRadius(g_overlayInner, false), RingRadius(g_overlayOuter, true) };
 				const float ringZ = cam.tz;
-				for (int ri = 0; ri < 2; ++ri) {
+				for (int pass = 0; pass < 2; ++pass) {
+					const int ri = MatchesBeacon(radii[0]) ? 1 - pass : pass; // green last when coincident
 					const float R = radii[ri];
 					ImVec2 ring[73];
 					int count = 0;
