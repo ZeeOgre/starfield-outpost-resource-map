@@ -694,16 +694,21 @@ namespace rs
 				for (int ri = 0; ri < 2; ++ri) {
 					const float R = radii[ri];
 					ImVec2 ring[73];
-					bool projected = true;
+					int count = 0;
+					const ImU32 color = ri == 0 ? IM_COL32(255, 255, 255, 230) : IM_COL32(255, 255, 255, 145);
+					auto flush = [&]() {
+						if (!g_menuBlocksMap && count > 1)
+							dl->AddPolyline(ring, count, color, ImDrawFlags_None, ri == 0 ? 2.f : 1.5f);
+						count = 0;
+					};
 					for (int k = 0; k <= 72; ++k) {
 						const float a = 6.2831853f * k / 72.f;
-						if (!pr.Project(bx + R * std::cos(a), by + R * std::sin(a), ringZ, ring[k])
-							|| !std::isfinite(ring[k].x) || !std::isfinite(ring[k].y)) projected = false;
+						ImVec2 point;
+						if (pr.Project(bx + R * std::cos(a), by + R * std::sin(a), ringZ, point)
+							&& std::isfinite(point.x) && std::isfinite(point.y)) ring[count++] = point;
+						else flush();
 					}
-					if (!g_menuBlocksMap && projected) {
-						const ImU32 color = ri == 0 ? IM_COL32(255, 255, 255, 230) : IM_COL32(255, 255, 255, 145);
-						dl->AddPolyline(ring, 73, color, ImDrawFlags_None, ri == 0 ? 2.f : 1.5f);
-					}
+					flush();
 				}
 				// Keep the crosshair at the same fixed map-plane height as the rings.
 				s_bx = bx; s_by = by; s_have = true;
