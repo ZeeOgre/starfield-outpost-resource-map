@@ -122,6 +122,8 @@ namespace rs::addr
 		if (!g_base) return 0;
 		std::uint32_t rva = 0;
 		if (g_haveLib && id < g_offsets.size()) rva = g_offsets[id];
+		// This new mapping is independently verified only for 1.16.244. Never reuse a format-2 ID.
+		if (id == LookupForm && (g_major != 1 || g_minor != 16 || g_build != 244 || rva != 0x5DE3B0)) return 0;
 		if (!rva || rva >= g_imageSize) return 0;
 		return g_base + rva;
 	}
@@ -186,7 +188,7 @@ namespace rs::addr
 	{
 		struct E { Id id; const char* name; };
 		static const E list[] = {
-			{ LookupForm, "TESForm::LookupByID" }, { QueryAt, "queryAt" }, { GetPlanet, "getPlanet" }, { Free, "free" }, { SurfaceMapUpdate, "SurfaceMapState::Update" },
+			{ LookupForm, "TESForm::GetFormByNumericID" }, { QueryAt, "queryAt" }, { GetPlanet, "getPlanet" }, { Free, "free" }, { SurfaceMapUpdate, "SurfaceMapState::Update" },
 			{ GlobalG, "world global G" }, { BoundsObject, "surface map bounds object" }, { BoundsK, "bounds K" }, { BoundsMargin, "bounds margin" },
 			{ PlayerVtable, "PlayerCharacter vtable" }, { SurfaceMapVtable, "SurfaceMapState vtable" }, { PlayerPointer, "player pointer global" }, { PlayerCamera, "PlayerCamera singleton" }, { UiGlobal, "UI object global" },
 		};

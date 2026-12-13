@@ -174,12 +174,14 @@ The settings save path preserves all five values when visibility or zoom changes
 - These are diagnostics and candidate/retry improvements, not evidence that an ultrawide rendering bug is fixed. None of the four target output modes was observed or validated during this change; no game runtime validation or tests were performed.
 
 ### Native beacon read implementation and validation limits
-- CommonLibSF revision 9caec209f0a3662dbaa94baeeadc37b6aba7a42b documents TESForm::LookupByID (Address Library ID 86125), BGSPropertySheet, BSTArray and BSTTuple3<TESForm*, TESForm*, SharedVal>.
+- SFSE revision 48535cc4306ab345252bf740c20a1c6194929b0e (0.2.21, Starfield 1.16.244) documents TESForm::GetFormByNumericID at RVA 0x5DE3B0 in sfse/GameForms.cpp. Reverse lookup in the installed format-5 versionlib-1-16-244-0.bin gives the unique ID 47401. The resolver gates this lookup to 1.16.244 and verifies that RVA before calling; other runtimes use the explicit fallback.
+- Lookup source: https://github.com/ianpatt/sfse/blob/48535cc4306ab345252bf740c20a1c6194929b0e/sfse/GameForms.cpp
+- CommonLibSF revision 9caec209f0a3662dbaa94baeeadc37b6aba7a42b documents BGSPropertySheet, BSTArray and BSTTuple3<TESForm*, TESForm*, SharedVal>. Its lookup ID 86125 is format 2, incompatible with our resolver, and must never be called through the format-5 database.
 - Source: https://github.com/Starfield-Reverse-Engineering/CommonLibSF/tree/9caec209f0a3662dbaa94baeeadc37b6aba7a42b/include/RE
 - The property component is located through the MSVC x64 RTTI base-class descriptors, rather than the stale TESObjectACTI field-offset comments. Reads validate returned form IDs/classes, non-virtual component metadata, array bounds, the exact AVIF pointer, no curve, a unique entry and a positive finite float. Faults fail closed.
 - xEdit's Starfield PRPS definition documents Actor Value, Value and optional Curve Table: https://github.com/TES5Edit/TES5Edit/blob/dev-4.1.5/Core/wbDefinitionsSF1.pas
 - Reads run every two seconds on the existing game-thread task; render code consumes a mutex-protected snapshot. Without a task tick, rendering keeps the explicit unavailable fallback. The 150m resource scan is unchanged.
-- This source-backed native reader has not been built or validated in-game during implementation; success must be confirmed by the live-property-sheet log and comparison to the loaded override. No tests were added or run.
+- The initial native reader built successfully, but the 12:11:48 user log reported a guarded read fault and both rings stayed yellow. Review identified the incompatible format-2 lookup ID; the corrected format-5 mapping requires a new runtime validation. Fault logs now identify the read stage. No automated tests were added or run.
 
 ### User runtime observation, 2026-12-13
 - Startup at 12:00:55 reports swapchain/backbuffer/client all 5120x1440. At 12:01:38, transient 2560x720 candidates are deferred, then a 2560x720 buffer is accepted with 100% depth coverage and 100,614 height cells updated. At 12:03:33 another capture is accepted with 99% coverage. The user reports the map working in this run.
