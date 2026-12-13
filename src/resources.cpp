@@ -27,6 +27,9 @@
 
 namespace rs
 {
+	static std::atomic<bool> g_useGameResourceColors{ false };
+	void SetUseGameResourceColors(bool enabled) { g_useGameResourceColors.store(enabled); }
+	bool UseGameResourceColors() { return g_useGameResourceColors.load(); }
 	namespace
 	{
 
@@ -300,6 +303,18 @@ namespace rs
 				e.formId = fid;
 				e.edid = PoolString(edidPtr);
 				FillEntry(e, g_reg.size());
+				if (UseGameResourceColors()) {
+					char typeName[96]{};
+					float rgb[3]{};
+					addr::RttiNameOf(ptr, typeName, sizeof(typeName));
+					bool valid = std::strcmp(typeName, ".?AVBGSResource@@") == 0 && e.edid.rfind("Res", 0) == 0 && Rd(ptr + off::kResourceSurfaceColor, rgb[0]) && Rd(ptr + off::kResourceSurfaceColor + 4, rgb[1]) && Rd(ptr + off::kResourceSurfaceColor + 8, rgb[2]);
+					for (float value : rgb) valid = valid && std::isfinite(value) && value >= 0.f && value <= 1.f;
+					if (valid) {
+						const auto channel = [](float value) { return static_cast<unsigned>(std::lround(value * 255.f)); };
+						e.color = 0xFF000000u | channel(rgb[0]) | (channel(rgb[1]) << 8) | (channel(rgb[2]) << 16);
+						RS_VERBOSE_LOG("resource palette: %s form=%08X source=game-surfaceColor rgb=(%.4f,%.4f,%.4f)", e.edid.c_str(), fid, rgb[0], rgb[1], rgb[2]);
+					} else Log("resource palette: %s form=%08X game color unavailable/invalid; using override palette", e.edid.c_str(), fid);
+				}
 				idx = static_cast<int>(g_reg.size());
 				g_regByForm[fid] = idx;
 				g_reg.push_back(e);

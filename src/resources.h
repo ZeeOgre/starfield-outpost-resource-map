@@ -4,6 +4,9 @@
 
 namespace rs
 {
+	// Set at startup from settings.ini; applies to map cells and their legends.
+	void SetUseGameResourceColors(bool enabled);
+	bool UseGameResourceColors();
 	// Starfield.esm: OutpostBuildAreaRadius (AVIF 0x63FC5) on OutpostBeaconActivator (0x2C60E9) is 150 m.
 	// Baseline for inner ring sentinel -1 and the unchanged resource scan radius.
 	inline constexpr float kOutpostBeaconBuildRadius = 150.f;

@@ -80,10 +80,10 @@ namespace rs
 
 		// ---- settings: which views are open, remembered in Documents\My Games\Starfield\SFSE\OutpostResourceMap\settings.ini
 		// so they come back after a restart and after a hot reload. Written only when something changed; a missing or damaged file means defaults.
-		struct Settings { bool panel = false, mini = false, surface = true; float zoom = 100.f; float miniInner = -1.f, miniOuter = 250.f, overlayInner = -1.f, overlayOuter = 250.f; bool verbose = false; };
+		struct Settings { bool panel = false, mini = false, surface = true; float zoom = 100.f; float miniInner = -1.f, miniOuter = 250.f, overlayInner = -1.f, overlayOuter = 250.f; bool verbose = false, gameColors = false; };
 		Settings g_savedSettings;
 		float g_miniInner = -1.f, g_miniOuter = 250.f, g_overlayInner = -1.f, g_overlayOuter = 250.f;
-		Settings CurrentSettings() { return { g_panelOn, g_miniVisible, g_smEnabled, g_zoomMini, g_miniInner, g_miniOuter, g_overlayInner, g_overlayOuter, VerboseLogsEnabled() }; }
+		Settings CurrentSettings() { return { g_panelOn, g_miniVisible, g_smEnabled, g_zoomMini, g_miniInner, g_miniOuter, g_overlayInner, g_overlayOuter, VerboseLogsEnabled(), UseGameResourceColors() }; }
 		std::filesystem::path SettingsPath() { return DataDir() / L"settings.ini"; }
 
 		// Reject malformed/non-finite numbers; invalid settings retain their current default/value.
@@ -137,6 +137,7 @@ namespace rs
 
 		void LoadSettings()
 		{
+			SetUseGameResourceColors(false);
 			SetVerboseLogs(false); // Missing/invalid VerboseLogs always defaults to off.
 			std::ifstream f(SettingsPath());
 			std::string line;
@@ -148,6 +149,7 @@ namespace rs
 				if (key == "panel") g_panelOn = on;
 				else if (key == "miniMap") g_miniVisible = on;
 				else if (key == "surfaceMap") g_smEnabled = on;
+				else if (key == "UseGameResourceColors") { float v; if (ParseSettingNumber(val, v) && (v == 0.f || v == 1.f)) SetUseGameResourceColors(v == 1.f); }
 				else if (key == "VerboseLogs") { float v; if (ParseSettingNumber(val, v) && (v == 0.f || v == 1.f)) SetVerboseLogs(v == 1.f); }
 				else if (key == "miniMapZoom") { float z; if (ParseSettingNumber(val, z) && z >= 60.f && z <= 600.f) g_zoomMini = z; }
 				else {
@@ -167,12 +169,12 @@ namespace rs
 			if (s.panel == g_savedSettings.panel && s.mini == g_savedSettings.mini && s.surface == g_savedSettings.surface
 			&& std::fabs(s.zoom - g_savedSettings.zoom) < 0.01f
 			&& s.miniInner == g_savedSettings.miniInner && s.miniOuter == g_savedSettings.miniOuter
-			&& s.overlayInner == g_savedSettings.overlayInner && s.overlayOuter == g_savedSettings.overlayOuter && s.verbose == g_savedSettings.verbose) return;
+			&& s.overlayInner == g_savedSettings.overlayInner && s.overlayOuter == g_savedSettings.overlayOuter && s.verbose == g_savedSettings.verbose && s.gameColors == g_savedSettings.gameColors) return;
 			std::ofstream f(SettingsPath(), std::ios::trunc);
 			if (!f) return;
 			f << "panel=" << s.panel << "\nminiMap=" << s.mini << "\nsurfaceMap=" << s.surface << "\nminiMapZoom=" << s.zoom << "\n"
 				<< "miniMapInnerRing=" << s.miniInner << "\nminiMapOuterRing=" << s.miniOuter
-				<< "\noverlayInnerRing=" << s.overlayInner << "\noverlayOuterRing=" << s.overlayOuter << "\nVerboseLogs=" << s.verbose << "\n";
+				<< "\noverlayInnerRing=" << s.overlayInner << "\noverlayOuterRing=" << s.overlayOuter << "\nVerboseLogs=" << s.verbose << "\nUseGameResourceColors=" << s.gameColors << "\n";
 			if (f) g_savedSettings = s;
 		}
 
@@ -494,6 +496,9 @@ namespace rs
 			ImGui::Dummy(ImVec2(S, S));
 			char vd[24]; FmtDist(vd, sizeof(vd), half);
 			ImGui::TextDisabled("%s   view +/-%s%s", mv.filter >= 0 ? mv.filterName.c_str() : "all resources", vd, mv.scanning ? "   scanning..." : "");
+			float playerXYZ[3]{};
+			if (GetPlayerPos(playerXYZ)) ImGui::TextDisabled("Player Cell XYZ: %.1f, %.1f, %.1f m", playerXYZ[0], playerXYZ[1], playerXYZ[2]);
+			else ImGui::TextDisabled("Player Cell XYZ: unavailable");
 			ImGui::EndGroup();
 			ImGui::SameLine();
 			ImGui::BeginGroup();
@@ -843,11 +848,20 @@ namespace rs
 				float known = 0.f;
 				GetAreaSummary(bx, by, GetRadius(), area, known);
 				float y2 = yy + 10.f;
-				dl->AddRectFilled(ImVec2(lx - 10, y2 - 6.f), ImVec2(W - 20, y2 + 28.f + std::max<size_t>(1, area.size()) * 20.f), IM_COL32(10, 12, 16, 200), 4.f);
+				dl->AddRectFilled(ImVec2(lx - 10, y2 - 6.f), ImVec2(W - 20, y2 + 68.f + std::max<size_t>(1, area.size()) * 20.f), IM_COL32(10, 12, 16, 200), 4.f);
 				char hd[96];
 				snprintf(hd, sizeof(hd), "Build at the +%s", known < 0.95f ? "  scanning..." : "");
 				dl->AddText(ImVec2(lx, y2), IM_COL32(255, 255, 255, 230), hd);
 				y2 += 22.f;
+				char coordinates[112];
+				snprintf(coordinates, sizeof(coordinates), "Cell XY: %.1f, %.1f m", bx, by);
+				dl->AddText(ImVec2(lx, y2), IM_COL32(210, 210, 210, 230), coordinates);
+				y2 += 20.f;
+				float selectedZ = 0;
+				if (TerrainHeightRobust(bx, by, &selectedZ)) snprintf(coordinates, sizeof(coordinates), "Cell Ground Z: %.1f m", selectedZ);
+				else snprintf(coordinates, sizeof(coordinates), "Cell Ground Z: unavailable");
+				dl->AddText(ImVec2(lx, y2), IM_COL32(210, 210, 210, 230), coordinates);
+				y2 += 20.f;
 				if (area.empty()) dl->AddText(ImVec2(lx, y2), IM_COL32(200, 200, 200, 220), "no resources found");
 				for (auto& e3 : area) {
 					dl->AddRectFilled(ImVec2(lx, y2 + 2), ImVec2(lx + 12, y2 + 14), e3.color);

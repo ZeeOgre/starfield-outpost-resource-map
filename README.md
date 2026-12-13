@@ -36,6 +36,7 @@ overlayInnerRing=-1
 overlayOuterRing=250
 miniMapZoom=100
 VerboseLogs=0
+UseGameResourceColors=0
 ```
 
 Ring values accept positive finite metres or -1. Inner -1 means the verified vanilla 150m baseline.
@@ -152,3 +153,5 @@ in use for drawing and readback. Preset availability does not mean a mode has be
 VerboseLogs defaults to 0 when absent. Set VerboseLogs=1 in settings.ini and restart the game to enable texture/preset probes, capture-stage traces, ring visibility diagnostics and five-second redraw summaries. The setting is preserved when settings.ini is rewritten. VerboseLogs=0 skips optional probe-log work; capture selection, validation and retries still run. Startup/resize output dimensions, accepted depth sizes and errors remain logged.
 
 Depth selection prefers observed full-size or padded output textures, then standard half-size candidates and validated fallbacks. Pre-resize and retired creation batches are excluded; untried candidates precede deferred retries. Reconstructed heights are checked before publication, and unchanged stationary captures retain the existing view. These are runtime-tested improvements for the observed modes, not a guarantee for every resolution or terrain.
+
+Follow-up resource colors and coordinates: UseGameResourceColors=0 preserves the plugin palette; set 1 in settings.ini and restart to read the loaded resource-record surface colors for both maps and legends. Invalid/unavailable values fall back per resource. Minimap displays player Cell XYZ (metres); Surface Map displays selected cursor/center Cell XY and depth-derived ground Z, or unavailable until captured. Coordinates are offsets from the current worldcell origin, not latitude/longitude. Biome tint and planetary coordinates are pending verified lookup/conversion paths.

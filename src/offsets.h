@@ -19,6 +19,9 @@ namespace rs::off
 	// Source: CommonLibSF BGSResource.h `BGSEditorID formEditorID // A8`; the editor id string pointer is the second qword of that object.
 	// Run-time check: the string must start with "Res" to be treated as a resource (ParseEdid).
 	constexpr int kResourceEditorIdStr = 0xB0;
+	// Source: CommonLibSF BGSResource.h `NiColor surfaceColor // 0D8` (revision 9caec209).
+	// Optional palette read: validate BGSResource RTTI, resource EDID, and finite RGB channels in [0,1].
+	constexpr int kResourceSurfaceColor = 0xD8;
 
 	// --- BSFixedString pool entry (engine string pool): flags, indirection pointer, characters
 	// Found by reverse engineering (not in CommonLibSF). Run-time check: bounded reads, empty string on any failure.
