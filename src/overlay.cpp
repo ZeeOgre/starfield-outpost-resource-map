@@ -80,10 +80,10 @@ namespace rs
 
 		// ---- settings: which views are open, remembered in Documents\My Games\Starfield\SFSE\OutpostResourceMap\settings.ini
 		// so they come back after a restart and after a hot reload. Written only when something changed; a missing or damaged file means defaults.
-		struct Settings { bool panel = false, mini = false, surface = true; float zoom = 100.f; float miniInner = -1.f, miniOuter = 250.f, overlayInner = -1.f, overlayOuter = 250.f; };
+		struct Settings { bool panel = false, mini = false, surface = true; float zoom = 100.f; float miniInner = -1.f, miniOuter = 250.f, overlayInner = -1.f, overlayOuter = 250.f; bool verbose = false; };
 		Settings g_savedSettings;
 		float g_miniInner = -1.f, g_miniOuter = 250.f, g_overlayInner = -1.f, g_overlayOuter = 250.f;
-		Settings CurrentSettings() { return { g_panelOn, g_miniVisible, g_smEnabled, g_zoomMini, g_miniInner, g_miniOuter, g_overlayInner, g_overlayOuter }; }
+		Settings CurrentSettings() { return { g_panelOn, g_miniVisible, g_smEnabled, g_zoomMini, g_miniInner, g_miniOuter, g_overlayInner, g_overlayOuter, VerboseLogsEnabled() }; }
 		std::filesystem::path SettingsPath() { return DataDir() / L"settings.ini"; }
 
 		// Reject malformed/non-finite numbers; invalid settings retain their current default/value.
@@ -137,6 +137,7 @@ namespace rs
 
 		void LoadSettings()
 		{
+			SetVerboseLogs(false); // Missing/invalid VerboseLogs always defaults to off.
 			std::ifstream f(SettingsPath());
 			std::string line;
 			while (f && std::getline(f, line)) {
@@ -147,6 +148,7 @@ namespace rs
 				if (key == "panel") g_panelOn = on;
 				else if (key == "miniMap") g_miniVisible = on;
 				else if (key == "surfaceMap") g_smEnabled = on;
+				else if (key == "VerboseLogs") { float v; if (ParseSettingNumber(val, v) && (v == 0.f || v == 1.f)) SetVerboseLogs(v == 1.f); }
 				else if (key == "miniMapZoom") { float z; if (ParseSettingNumber(val, z) && z >= 60.f && z <= 600.f) g_zoomMini = z; }
 				else {
 					float* radius = key == "miniMapInnerRing" ? &g_miniInner : key == "miniMapOuterRing" ? &g_miniOuter
@@ -156,6 +158,7 @@ namespace rs
 				}
 			}
 			g_savedSettings = CurrentSettings();
+			Log("logging: VerboseLogs=%d", VerboseLogsEnabled());
 		}
 
 		void SaveSettingsIfChanged()
@@ -164,12 +167,12 @@ namespace rs
 			if (s.panel == g_savedSettings.panel && s.mini == g_savedSettings.mini && s.surface == g_savedSettings.surface
 			&& std::fabs(s.zoom - g_savedSettings.zoom) < 0.01f
 			&& s.miniInner == g_savedSettings.miniInner && s.miniOuter == g_savedSettings.miniOuter
-			&& s.overlayInner == g_savedSettings.overlayInner && s.overlayOuter == g_savedSettings.overlayOuter) return;
+			&& s.overlayInner == g_savedSettings.overlayInner && s.overlayOuter == g_savedSettings.overlayOuter && s.verbose == g_savedSettings.verbose) return;
 			std::ofstream f(SettingsPath(), std::ios::trunc);
 			if (!f) return;
 			f << "panel=" << s.panel << "\nminiMap=" << s.mini << "\nsurfaceMap=" << s.surface << "\nminiMapZoom=" << s.zoom << "\n"
 				<< "miniMapInnerRing=" << s.miniInner << "\nminiMapOuterRing=" << s.miniOuter
-				<< "\noverlayInnerRing=" << s.overlayInner << "\noverlayOuterRing=" << s.overlayOuter << "\n";
+				<< "\noverlayInnerRing=" << s.overlayInner << "\noverlayOuterRing=" << s.overlayOuter << "\nVerboseLogs=" << s.verbose << "\n";
 			if (f) g_savedSettings = s;
 		}
 
@@ -371,7 +374,7 @@ namespace rs
 				if (!NameIn(nm, { ".?AVStarMapMenu@StarMap@@", ".?AVCursorMenu@@" })) { map = true; blockers += nm; blockers += ' '; }
 			}
 			static std::string s_lastBlockers;
-			if (blockers != s_lastBlockers) { s_lastBlockers = blockers; Log("menus: over the map: %s", blockers.empty() ? "(none)" : blockers.c_str()); }
+			if (blockers != s_lastBlockers) { s_lastBlockers = blockers; RS_VERBOSE_LOG("menus: over the map: %s", blockers.empty() ? "(none)" : blockers.c_str()); }
 			g_menuBlocksGame = game; g_menuBlocksMap = map;
 		}
 
@@ -382,7 +385,11 @@ namespace rs
 			{
 				const bool smOpen = SurfaceMapOpen();
 				SMCamera cam;
-				g_smActive = g_smEnabled && smOpen && GetSurfaceMapCamera(cam);
+				const bool cameraOK = smOpen && GetSurfaceMapCamera(cam);
+				g_smActive = g_smEnabled && smOpen && cameraOK;
+				static int lastState = -1;
+				const int state = (smOpen ? 1 : 0) | (cameraOK ? 2 : 0) | (g_smEnabled ? 4 : 0) | (g_menuBlocksMap ? 8 : 0);
+				if (state != lastState) { RS_VERBOSE_LOG("surface visibility: open=%d camera=%d enabled=%d menuBlocked=%d", smOpen, cameraOK, g_smEnabled, g_menuBlocksMap); lastState = state; }
 				if (g_smActive) { SetViewsActive(false, true); DrawSurfaceMapOverlay(cam); return; }
 				if (smOpen) { SetViewsActive(false, false); return; }   // surface map open with the overlay off: show nothing at all
 			}
@@ -582,7 +589,10 @@ namespace rs
 
 			DepthTick(g_dev, g_queue, cam, W, H);
 			float pp[3]{};
-			if (!GetPlayerPos(pp)) return;
+			const bool playerOK = GetPlayerPos(pp);
+			static int lastPlayerOK = -1;
+			if (lastPlayerOK != static_cast<int>(playerOK)) { RS_VERBOSE_LOG("surface visibility: playerAvailable=%d", playerOK); lastPlayerOK = playerOK; }
+			if (!playerOK) return;
 			const float focal = W * 0.5f * std::sqrt(cam.proj[0] * cam.proj[0] + cam.proj[1] * cam.proj[1] + cam.proj[2] * cam.proj[2]);   // pixel focal length (the row's length: its sign and direction follow the map's rotation)
 			const float half = std::min(6000.f, cam.dist * 1.15f);      // world area to request: about one camera distance around the target
 			const float ppm = focal / cam.dist;                         // pixels per metre at the target
@@ -600,7 +610,38 @@ namespace rs
 			const bool camSame = s_key.valid && s_key.tx == cam.tx && s_key.ty == cam.ty && s_key.dist == cam.dist && s_key.W == W && s_key.H == H
 				&& std::memcmp(s_key.proj, cam.proj, sizeof(s_key.proj)) == 0;
 			// a new depth capture only matters while something moves; for a still map it is applied at most once a second (late-loading terrain)
-			const bool rebuild = !camSame || rev != s_key.rev || (depth.get() != s_key.depth && tickNow - s_key.built > 1000);
+			const bool depthChanged = depth.get() != s_key.depth && tickNow - s_key.built > 1000;
+			const bool rebuild = !camSame || rev != s_key.rev || depthChanged;
+			// Aggregate causes: these can overlap in a frame. Never log each redraw.
+			static DWORD reportAt = 0;
+			static unsigned frames = 0, builds = 0, cameras = 0, revisions = 0, depths = 0, sizes = 0;
+			static unsigned targetChanges = 0, distanceChanges = 0, matrixChanges = 0, initial = 0, completedBuilds = 0;
+			static float maxTargetDelta = 0, maxDistanceDelta = 0, maxMatrixDelta = 0;
+			static int maxMatrixIndex = -1;
+			if (VerboseLogsEnabled()) {
+			if (rebuild) {
+				initial += !s_key.valid;
+				targetChanges += s_key.tx != cam.tx || s_key.ty != cam.ty;
+				distanceChanges += s_key.dist != cam.dist;
+				matrixChanges += std::memcmp(s_key.proj, cam.proj, sizeof(s_key.proj)) != 0;
+				if (s_key.valid) {
+					maxTargetDelta = std::max(maxTargetDelta, std::hypot(cam.tx - s_key.tx, cam.ty - s_key.ty));
+					maxDistanceDelta = std::max(maxDistanceDelta, std::fabs(cam.dist - s_key.dist));
+					for (int i = 0; i < 16; ++i) { const float delta = std::fabs(cam.proj[i] - s_key.proj[i]); if (delta > maxMatrixDelta) { maxMatrixDelta = delta; maxMatrixIndex = i; } }
+				}
+			}
+			++frames;
+			if (rebuild) { ++builds; cameras += !camSame; revisions += rev != s_key.rev; depths += depthChanged; sizes += W != s_key.W || H != s_key.H; }
+			if (!reportAt) reportAt = tickNow;
+			if (tickNow - reportAt >= 5000) {
+				RS_VERBOSE_LOG("surface redraw summary: interval=%lums frames=%u rebuilds=%u cameraOrProjection=%u resourceRevision=%u depthUpdate=%u outputSize=%u actual=%.0fx%.0f rev=%lld quads=%zu", tickNow - reportAt, frames, builds, cameras, revisions, depths, sizes, W, H, rev, s_quads.size());
+				RS_VERBOSE_LOG("surface rebuild detail: completed=%u initial=%u targetXY=%u distance=%u projection=%u maxDeltaTarget=%.9g maxDeltaDistance=%.9g maxDeltaMatrix=%.9g matrixIndex=%d target=(%.3f,%.3f,%.3f) camera=(%.3f,%.3f,%.3f) distance=%.3f; counts overlap; requests can exceed completed builds", completedBuilds, initial, targetChanges, distanceChanges, matrixChanges, maxTargetDelta, maxDistanceDelta, maxMatrixDelta, maxMatrixIndex, cam.tx, cam.ty, cam.tz, cam.px, cam.py, cam.pz, cam.dist);
+				reportAt = tickNow; frames = builds = cameras = revisions = depths = sizes = 0;
+				completedBuilds = initial = targetChanges = distanceChanges = matrixChanges = 0;
+				maxTargetDelta = maxDistanceDelta = maxMatrixDelta = 0; maxMatrixIndex = -1;
+			}
+
+			} // optional redraw accounting
 
 			// Level of detail follows the zoom, with some hysteresis so it does not flicker at the boundary: coarse (32 m) squares once the scale bar reaches 250 m,
 			// fine (8 m) squares when zoomed in closer. The two are never mixed in one view.
@@ -610,9 +651,11 @@ namespace rs
 			MapView mv;
 			GetMapView(mv, half, cam.tx - pp[0], cam.ty - pp[1], ppm * 2.f * half, haveBounds ? bnd : nullptr, rebuild, s_coarseView);
 			MapSetInterest(true, cam.tx, cam.ty, std::min(cam.dist, 5000.f));
-			if (!mv.valid) return;
+			static int lastValid = -1;
+			if (lastValid != static_cast<int>(mv.valid)) { RS_VERBOSE_LOG("surface visibility: resourceMapValid=%d scanning=%d; rings independent of resource scan", mv.valid, mv.scanning); lastValid = mv.valid; }
 
 			ImDrawList* dl = ImGui::GetBackgroundDrawList();
+			if (mv.valid) { // Only resource quads depend on scan availability.
 			if (rebuild) {
 				// keep clear of the game's own UI: info panel (left), side tab, bottom prompts
 				const float uiX = W * 0.25f, uiY0 = H * 0.04f, uiY1 = H * 0.70f, uiY2 = H * 0.90f;
@@ -680,6 +723,7 @@ namespace rs
 					}
 				}
 				flush();
+				if (VerboseLogsEnabled()) ++completedBuilds;
 				s_key.valid = true; s_key.tx = cam.tx; s_key.ty = cam.ty; s_key.dist = cam.dist; s_key.W = W; s_key.H = H; s_key.rev = rev; s_key.depth = depth.get(); s_key.built = tickNow;
 				std::memcpy(s_key.proj, cam.proj, sizeof(s_key.proj));
 			}
@@ -709,17 +753,32 @@ namespace rs
 					}
 				}
 
+			} // resource quads
+
 			// "if I build here": outpost-radius circle around the mouse cursor (the map centre when the cursor is not over terrain)
 			float bx = cam.tx, by = cam.ty;
 			{
 				// with a prompt open the mouse belongs to the prompt: keep the last point so the "Build at the +" numbers do not change under it
 				static float s_curX = 0, s_curY = 0; static bool s_curOk = false;
+				static SMCamera pointCamera{};
+				static int pointGeneration = -1;
+				static float pointW = 0, pointH = 0;
+				static DWORD pointFrame = 0;
+				const int generation = MapGeneration();
+				const bool samePointView = s_curOk && tickNow - pointFrame < 500 && W == pointW && H == pointH && generation == pointGeneration && pointCamera.tx == cam.tx && pointCamera.ty == cam.ty && pointCamera.tz == cam.tz && pointCamera.dist == cam.dist && std::memcmp(pointCamera.proj, cam.proj, sizeof(cam.proj)) == 0;
+				pointFrame = tickNow;
 				float gx, gy;
-				if (g_menuBlocksMap && s_curOk) { bx = s_curX; by = s_curY; }
+				int pointSource = 0; // 0=map center, 1=cursor ground, 2=held during a transient miss, 3=prompt
+				if (g_menuBlocksMap && samePointView) { bx = s_curX; by = s_curY; pointSource = 3; }
 				else {
-					if (CursorGround(cam, W, H, &gx, &gy) && (!haveBounds || (gx >= bnd[0] && gx <= bnd[2] && gy >= bnd[1] && gy <= bnd[3]))) { bx = gx; by = gy; }
-					s_curX = bx; s_curY = by; s_curOk = true;
+					if (CursorGround(cam, W, H, &gx, &gy) && (!haveBounds || (gx >= bnd[0] && gx <= bnd[2] && gy >= bnd[1] && gy <= bnd[3]))) {
+						bx = gx; by = gy; pointSource = 1;
+						s_curX = bx; s_curY = by; s_curOk = true; pointCamera = cam; pointGeneration = generation; pointW = W; pointH = H;
+					} else if (samePointView) { bx = s_curX; by = s_curY; pointSource = 2; }
+					else s_curOk = false;
 				}
+				static int lastPointSource = -1;
+				if (pointSource != lastPointSource) { RS_VERBOSE_LOG("surface rings: pointSource=%s center=(%.1f,%.1f) planeZ=%.1f", pointSource == 1 ? "cursor-ground" : pointSource == 2 ? "held-same-view" : pointSource == 3 ? "prompt-held" : "map-center", bx, by, cam.tz); lastPointSource = pointSource; }
 			}
 			{
 				// Smooth the cursor point; draw the rings in one flat plane so terrain relief cannot warp them.
@@ -729,6 +788,7 @@ namespace rs
 				else s_have = false;   // first frame or a jump: no history to blend with
 				const float radii[] = { RingRadius(g_overlayInner, false), RingRadius(g_overlayOuter, true) };
 				const float ringZ = cam.tz;
+				unsigned drawnMask = 0;
 				for (int pass = 0; pass < 2; ++pass) {
 					const int ri = MatchesBeacon(radii[0]) ? 1 - pass : pass; // green last when coincident
 					const float R = radii[ri];
@@ -736,8 +796,9 @@ namespace rs
 					int count = 0;
 					const ImU32 color = RingColor(R, 230);
 					auto flush = [&]() {
-						if (!g_menuBlocksMap && count > 1)
-							dl->AddPolyline(ring, count, color, ImDrawFlags_None, ri == 0 ? 2.f : 1.5f);
+						if (!g_menuBlocksMap && count > 1) {
+							dl->AddPolyline(ring, count, color, ImDrawFlags_None, ri == 0 ? 2.f : 1.5f); drawnMask |= 1u << ri;
+						}
 						count = 0;
 					};
 					for (int k = 0; k <= 72; ++k) {
@@ -749,6 +810,8 @@ namespace rs
 					}
 					flush();
 				}
+				static unsigned lastMask = ~0u;
+				if (drawnMask != lastMask) { RS_VERBOSE_LOG("surface rings: projectedDrawMask=%u menuBlocked=%d planeZ=%.1f cameraDistance=%.1f", drawnMask, g_menuBlocksMap, ringZ, cam.dist); lastMask = drawnMask; }
 				// Keep the crosshair at the same fixed map-plane height as the rings.
 				s_bx = bx; s_by = by; s_have = true;
 				ImVec2 ctr;
@@ -757,6 +820,8 @@ namespace rs
 					dl->AddLine(ImVec2(ctr.x, ctr.y - 9), ImVec2(ctr.x, ctr.y + 9), IM_COL32(255, 255, 255, 230), 2.f);
 				}
 			}
+
+			if (!mv.valid) return; // Resource legend/panel await a valid scan; rings above remain visible.
 
 			// legend, top-right
 			const float lx = W - 330.f, ly = 70.f;
@@ -921,6 +986,7 @@ namespace rs
 			InFlight inflight;
 			if (g_stopping) return oResize(sc, bc, w, h, fmt, fl);
 			if (g_init) { WaitIdle(); ReleaseFrames(); }
+			DepthBeginResize();
 			HRESULT hr = oResize(sc, bc, w, h, fmt, fl);
 			if (g_init && SUCCEEDED(hr)) {
 				IDXGISwapChain3* sc3 = nullptr;

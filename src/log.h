@@ -1,4 +1,5 @@
 #pragma once
+#include <atomic>
 #include <cstdarg>
 #include <cstdio>
 #include <mutex>
@@ -11,6 +12,9 @@
 // stub and earlier reloaded cores) writes to the same file.
 namespace rs
 {
+	inline std::atomic<bool> g_verboseLogs{ false };
+	inline bool VerboseLogsEnabled() { return g_verboseLogs.load(std::memory_order_relaxed); }
+	inline void SetVerboseLogs(bool enabled) { g_verboseLogs.store(enabled, std::memory_order_relaxed); }
 	// Folder for the mod's own data: settings.ini (remembered views) and controls.ini (key bindings).
 	inline std::filesystem::path DataDir()
 	{
@@ -55,3 +59,6 @@ namespace rs
 		}
 	}
 }
+
+// Guard argument evaluation, formatting and file I/O for optional diagnostics.
+#define RS_VERBOSE_LOG(...) do { if (::rs::VerboseLogsEnabled()) ::rs::Log(__VA_ARGS__); } while (false)

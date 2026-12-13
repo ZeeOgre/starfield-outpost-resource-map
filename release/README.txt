@@ -36,6 +36,7 @@ miniMapOuterRing=250
 overlayInnerRing=-1
 overlayOuterRing=250
 miniMapZoom=100
+VerboseLogs=0
 
 Ring values accept positive finite metres or -1. Inner -1 means the verified vanilla 150m baseline.
 Outer -1 attempts a native read of OutpostBuildAreaRadius (AVIF 0x63FC5) from the loaded OutpostBeaconActivator
@@ -71,3 +72,7 @@ Depth selection prefers half-resolution textures from the closest standard outpu
 Dual QHD, 4K UHD, 5K2K, 5K, 6K and 8K UHD. For example, windowed 5120x1409 prefers 2560x720 depth.
 If that texture is unavailable or fails validation, other eligible textures are tried. Actual output/texture dimensions remain
 in use for drawing and readback. Preset availability does not mean a mode has been validated; 6K/8K are unverified.
+
+VerboseLogs defaults to 0 when absent. Set VerboseLogs=1 in settings.ini and restart the game to enable texture/preset probes, capture-stage traces, ring visibility diagnostics and five-second redraw summaries. The setting is preserved when settings.ini is rewritten. VerboseLogs=0 skips optional probe-log work; capture selection, validation and retries still run. Startup/resize output dimensions, accepted depth sizes and errors remain logged.
+
+Depth selection prefers observed full-size or padded output textures, then standard half-size candidates and validated fallbacks. Pre-resize and retired creation batches are excluded; untried candidates precede deferred retries. Reconstructed heights are checked before publication, and unchanged stationary captures retain the existing view. These are runtime-tested improvements for the observed modes, not a guarantee for every resolution or terrain.

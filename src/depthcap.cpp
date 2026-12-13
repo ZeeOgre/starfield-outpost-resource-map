@@ -50,16 +50,20 @@ namespace rs
 	namespace
 	{
 		// ======================= tracking of depth textures =======================
-		struct DInfo { UINT64 w{}; UINT h{}; DXGI_FORMAT fmt{}; };
+		struct DInfo { UINT64 w{}; UINT h{}; DXGI_FORMAT fmt{}; UINT64 serial{}; DWORD created{}; };
+		UINT64 g_resourceSerial = 0, g_minResourceSerial = 0; // guarded by g_mu
+		DWORD g_lastNearCreation = 0;
+		std::atomic<float> g_actualW{ 0 }, g_actualH{ 0 };
 
 		void LogResolutionProbe(UINT64 w, UINT h)
 		{
-			// Always report observed dimensions, including nonstandard/windowed depth textures.
-			Log("depth texture: observed %llux%u", static_cast<unsigned long long>(w), h);
+			if (!VerboseLogsEnabled()) return; // Skip diagnostic matching loops when disabled.
+			// Report observed dimensions, including nonstandard/windowed depth textures.
+			RS_VERBOSE_LOG("depth texture: observed %llux%u", static_cast<unsigned long long>(w), h);
 			for (const auto& preset : kResolutionPresets) {
 				for (UINT scale : { 1u, 2u, 4u }) {
 					if (w == preset.width / scale && h == preset.height / scale)
-						Log("depth preset match: %s %ux%u at 1/%u (dimension match only)", preset.name, preset.width, preset.height, scale);
+						RS_VERBOSE_LOG("depth preset match: %s %ux%u at 1/%u (dimension match only)", preset.name, preset.width, preset.height, scale);
 				}
 			}
 		}
@@ -73,10 +77,12 @@ namespace rs
 				const double dy = (static_cast<double>(info.h) - height) / height;
 				return dx * dx + dy * dy;
 			};
+			const double full = error(W, H);
+			if (full < 0.005) return -1; // observed full-size/padded source first; still requires validation
 			const double snapped = error(preset.width * 0.5, preset.height * 0.5);
 			if (snapped < 1e-12) return 0;                 // forced standard half-size first
 			const double actual = error(W * 0.5, H * 0.5);
-			if (actual < 0.0004) return 1 + actual;        // actual half-size / minor padding next
+			if (actual < 0.005) return 1;                 // near actual half-size: newest first, including padded/windowed textures
 			return 2 + std::min(snapped, actual);         // remaining candidates still get tried
 		}
 		std::atomic<unsigned> g_outputEpoch{ 0 };
@@ -110,7 +116,24 @@ namespace rs
 			auto* r = static_cast<ID3D12Resource*>(out);
 			LogResolutionProbe(d->Width, d->Height);
 			std::lock_guard g(g_mu);
-			g_info[r] = { d->Width, d->Height, d->Format };
+			const UINT64 serial = ++g_resourceSerial;
+			const double W = g_actualW.load(), H = g_actualH.load();
+			const double dx = W > 0 ? (d->Width - W * 0.5) / (W * 0.5) : 100;
+			const double dy = H > 0 ? (d->Height - H * 0.5) / (H * 0.5) : 100;
+			if (dx * dx + dy * dy < 0.005) {
+				const DWORD now = GetTickCount();
+				// Conservative replacement cohort: never fall back to pre-cohort textures.
+				// Creation is not proof of current writes; prefer no capture over retired data.
+				if (!g_lastNearCreation || now - g_lastNearCreation > 250) {
+					UINT64 batchStart = serial;
+					for (const auto& entry : g_info) if (now - entry.second.created <= 250) batchStart = std::min(batchStart, entry.second.serial);
+					g_minResourceSerial = std::max(g_minResourceSerial, batchStart); // retain full-size siblings created just before half-size siblings
+					++g_outputEpoch;
+					RS_VERBOSE_LOG("depth retirement: new near-half creation cohort starts at serial=%llu actual=%llux%u; older textures excluded", static_cast<unsigned long long>(serial), static_cast<unsigned long long>(d->Width), d->Height);
+				}
+				g_lastNearCreation = now;
+			}
+			g_info[r] = { d->Width, d->Height, d->Format, serial, GetTickCount() };
 			r->AddRef();
 			g_held.push_back(r);
 			// keep at most kMaxHeld textures and kMaxHeldBytes of video memory alive: our references stop the game from freeing them
@@ -171,6 +194,9 @@ namespace rs
 		ID3D12Fence*               g_fence = nullptr;
 		UINT64                     g_fenceVal = 0;
 		bool                       g_pending = false;
+		bool                       g_captureStopped = false; // failed signal/device: never reuse resources possibly still in flight
+		bool                       g_traceCapture = false;
+		DWORD                      g_lastCaptureTrace = 0, g_lastPendingLog = 0;
 		unsigned                   g_pendingEpoch = 0;
 		DWORD                      g_lastSubmit = 0;
 		DWORD                      g_sinceOpen = 0;             // ms since the Surface Map was opened (see DepthTick)
@@ -236,14 +262,14 @@ namespace rs
 				g_bad.insert(j.cand);
 				g_retryAt.erase(j.cand);
 				if (g_sel == j.cand) g_sel = nullptr;
-				Log("depth height: candidate %dx%d rejected: %s", w, h, why);
+				RS_VERBOSE_LOG("depth height: candidate %dx%d rejected: %s", w, h, why);
 			};
 			auto defer = [&](const char* why) {
 				std::lock_guard g(g_selMu);
 				if (j.outputEpoch != g_outputEpoch.load()) return;
 				g_retryAt[j.cand] = GetTickCount() + 1000;
 				if (g_sel == j.cand) g_sel = nullptr;
-				Log("depth height: candidate %dx%d deferred: %s", w, h, why);
+				RS_VERBOSE_LOG("depth height: candidate %dx%d deferred: %s", w, h, why);
 			};
 			if (nzfrac < 0.03) { defer("almost no depth data yet"); return; }
 			if (!already && centerD <= 0) { defer("map centre has no terrain depth yet"); return; }
@@ -257,23 +283,20 @@ namespace rs
 			const float mu = M[11] - lam * M[15];
 			const float A[9] = { M[0], M[1], M[2], M[4], M[5], M[6], M[12], M[13], M[14] };   // inverse of [r0; r1; r3] (xyz parts)
 			const float det = A[0] * (A[4] * A[8] - A[5] * A[7]) - A[1] * (A[3] * A[8] - A[5] * A[6]) + A[2] * (A[3] * A[7] - A[4] * A[6]);
-			if (std::fabs(det) < 1e-9f) return;
+			if (!std::isfinite(det) || std::fabs(det) < 1e-9f) { defer("camera projection is singular or invalid"); return; }
 			const float id = 1.f / det;
 			float inv[9];
 			inv[0] = (A[4] * A[8] - A[5] * A[7]) * id; inv[1] = (A[2] * A[7] - A[1] * A[8]) * id; inv[2] = (A[1] * A[5] - A[2] * A[4]) * id;
 			inv[3] = (A[5] * A[6] - A[3] * A[8]) * id; inv[4] = (A[0] * A[8] - A[2] * A[6]) * id; inv[5] = (A[2] * A[3] - A[0] * A[5]) * id;
 			inv[6] = (A[3] * A[7] - A[4] * A[6]) * id; inv[7] = (A[1] * A[6] - A[0] * A[7]) * id; inv[8] = (A[0] * A[4] - A[1] * A[3]) * id;
 
+			float matchRatio = 0, predictedDepth = 0;
 			if (centerD > 0) {   // the depth predicted at the map target must match what the buffer holds
 				const float zT = M[12] * j.cam.tx + M[13] * j.cam.ty + M[14] * j.cam.tz + M[15];
-				const float ratio = centerD / ((1.f - lam) - mu / zT);
+				predictedDepth = (1.f - lam) - mu / zT;
+				const float ratio = matchRatio = centerD / predictedDepth;
 				if (!(ratio > 0.5f && ratio < 2.0f)) { if (already) defer("selected depth no longer matches the camera model"); else reject("depth does not match the camera model"); return; }
 			} else if (!already) return;
-			{
-				std::lock_guard g(g_selMu);
-				if (j.outputEpoch != g_outputEpoch.load()) return;
-				if (g_sel != j.cand) { g_sel = j.cand; Log("depth height: using the %dx%d depth buffer (ground %.0f%% of it)", w, h, nzfrac * 100.0); }
-			}
 
 			// splat the visible terrain into a temporary window of 8 m cells around the target (every 2nd pixel: pixels are smaller than cells)
 			constexpr int N = 1024;
@@ -282,6 +305,8 @@ namespace rs
 			if (sum.empty()) { sum.assign(static_cast<size_t>(N) * N, 0.f); cnt.assign(static_cast<size_t>(N) * N, 0); }
 			static std::vector<int> touched;
 			touched.clear();
+			unsigned decoded = 0, implausible = 0;
+			const float heightLimit = std::max(1000.f, j.cam.dist * 2.f); // conservative capture heuristic, not a game terrain limit
 			for (int y = 0; y < h; y += 2) {
 				const float b = 1.f - 2.f * (y + 0.5f) / h;
 				const float* row = &j.d[static_cast<size_t>(y) * w];
@@ -296,6 +321,8 @@ namespace rs
 					const float wx = inv[0] * rx + inv[1] * ry + inv[2] * rz;
 					const float wy = inv[3] * rx + inv[4] * ry + inv[5] * rz;
 					const float wz = inv[6] * rx + inv[7] * ry + inv[8] * rz;
+					++decoded;
+					if (!std::isfinite(wx) || !std::isfinite(wy) || !std::isfinite(wz) || std::fabs(wz - j.cam.tz) > heightLimit) { ++implausible; continue; }
 					const int cx = static_cast<int>(std::floor(wx / kHCell)) - ox, cy = static_cast<int>(std::floor(wy / kHCell)) - oy;
 					if (static_cast<unsigned>(cx) >= static_cast<unsigned>(N) || static_cast<unsigned>(cy) >= static_cast<unsigned>(N)) continue;
 					const int idx = cy * N + cx;
@@ -303,20 +330,58 @@ namespace rs
 					sum[idx] += wz;
 				}
 			}
+			if (!decoded || touched.empty() || static_cast<double>(implausible) / decoded > 0.01) {
+				for (int idx : touched) { sum[idx] = 0; cnt[idx] = 0; }
+				RS_VERBOSE_LOG("depth validation: reject actual=%dx%d implausible=%u decoded=%u targetZ=%.3f verticalEnvelope=+/-%.1fm (heuristic)", w, h, implausible, decoded, j.cam.tz, heightLimit);
+				reject("multi-point reconstructed heights outside conservative capture envelope");
+				return;
+			}
+			{
+				std::lock_guard g(g_selMu);
+				if (j.outputEpoch != g_outputEpoch.load()) return;
+				if (g_sel != j.cand) { g_sel = j.cand; Log("depth height: using the %dx%d depth buffer (ground %.0f%% of it)", w, h, nzfrac * 100.0); }
+			}
+			const bool verbose = VerboseLogsEnabled();
+			float minZ = INFINITY, maxZ = -INFINITY, maxHeightChange = 0;
+			unsigned newCells = 0, changedCells = 0, comparableCells = 0;
 			for (int idx : touched) {
-				HSet((idx % N) + ox, (idx / N) + oy, sum[idx] / cnt[idx]);
+				const float nextZ = sum[idx] / cnt[idx];
+				{
+					if (verbose) { minZ = std::min(minZ, nextZ); maxZ = std::max(maxZ, nextZ); }
+					const float previousZ = HGet((idx % N) + ox, (idx / N) + oy);
+					if (std::isfinite(previousZ)) { ++comparableCells; const float change = std::fabs(nextZ - previousZ); changedCells += change > 0.05f; maxHeightChange = std::max(maxHeightChange, change); if (change > 0.05f) HSet((idx % N) + ox, (idx / N) + oy, nextZ); }
+					else { ++newCells; HSet((idx % N) + ox, (idx / N) + oy, nextZ); }
+				}
 				sum[idx] = 0.f; cnt[idx] = 0;
 			}
 
+			if (verbose) {
+				static DWORD lastHeightReport = 0;
+				if (!already || !lastHeightReport || GetTickCount() - lastHeightReport >= 5000) {
+					lastHeightReport = GetTickCount();
+					const float targetZ = HGet(static_cast<int>(std::floor(j.cam.tx / kHCell)), static_cast<int>(std::floor(j.cam.ty / kHCell)));
+					const float playerZ = HGet(static_cast<int>(std::floor(j.player[0] / kHCell)), static_cast<int>(std::floor(j.player[1] / kHCell)));
+					RS_VERBOSE_LOG("depth measurements: epoch=%u actual=%dx%d newlySelected=%d ground=%.2f%% centerDepth=%.9g predicted=%.9g ratio=%.9g lambda=%.9g mu=%.9g", j.outputEpoch, w, h, !already, nzfrac * 100.0, centerD, predictedDepth, matchRatio, lam, mu);
+					RS_VERBOSE_LOG("depth heights: updated=%zu new=%u comparable=%u changedOver5cm=%u maxChange=%.3f range=[%.3f,%.3f] targetGridZ=%.3f cameraTargetZ=%.3f playerGridZ=%.3f playerZ=%.3f", touched.size(), newCells, comparableCells, changedCells, maxHeightChange, touched.empty() ? 0.f : minZ, touched.empty() ? 0.f : maxZ, targetZ, j.cam.tz, playerZ, j.player[2]);
+				}
+			}
+
 			{   // keep this capture for visibility tests (hidden behind the terrain or not); the pixel data is handed over, not copied
+				{ std::lock_guard g(g_viewMu);
+					if (already && !newCells && !changedCells && g_view && g_view->w == w && g_view->h == h && std::memcmp(g_view->M, M, sizeof(g_view->M)) == 0) {
+						RS_VERBOSE_LOG("depth publication: unchanged camera and terrain (<=5cm); retain view, no depth-driven rebuild");
+						return;
+					}
+				}
 				auto v = std::make_shared<DepthView>();
 				v->d = std::move(j.d); v->w = w; v->h = h; std::memcpy(v->M, M, sizeof(v->M)); v->lam = lam; v->mu = mu;
 				std::lock_guard g(g_viewMu);
+				if (j.outputEpoch != g_outputEpoch.load()) return;
 				g_view = std::move(v);
 			}
 
 			const int n = ++g_jobsDone;
-			if (n == 1) {
+			if (n == 1 && VerboseLogsEnabled()) {
 				const float chk = HGet(static_cast<int>(std::floor(j.player[0] / kHCell)), static_cast<int>(std::floor(j.player[1] / kHCell)));
 				Log("depth height #%d: %zu cells updated; at the player (%.0f,%.0f) depth says z=%.2f, player z=%.2f", n, touched.size(), j.player[0], j.player[1], chk, j.player[2]);
 			}
@@ -337,16 +402,23 @@ namespace rs
 			}
 		}
 
+		bool CaptureOK(ID3D12Device* dev, HRESULT hr, const char* stage)
+		{
+			if (SUCCEEDED(hr)) return true;
+			Log("depth capture: %s failed hr=0x%08X deviceReason=0x%08X", stage, static_cast<unsigned>(hr), static_cast<unsigned>(dev->GetDeviceRemovedReason()));
+			return false;
+		}
+
 		bool EnsureObjects(ID3D12Device* dev, UINT64 need)
 		{
-			if (!g_al && FAILED(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&g_al)))) return false;
-			if (!g_cl) { if (FAILED(dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, g_al, nullptr, IID_PPV_ARGS(&g_cl)))) return false; g_cl->Close(); }
-			if (!g_fence && FAILED(dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&g_fence)))) return false;
+			if (!g_al && !CaptureOK(dev, dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&g_al)), "CreateCommandAllocator")) return false;
+			if (!g_cl) { if (!CaptureOK(dev, dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, g_al, nullptr, IID_PPV_ARGS(&g_cl)), "CreateCommandList")) return false; if (!CaptureOK(dev, g_cl->Close(), "initial Close")) return false; }
+			if (!g_fence && !CaptureOK(dev, dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&g_fence)), "CreateFence")) return false;
 			if (!g_rb || g_rbSize < need) {
 				if (g_rb) { g_rb->Release(); g_rb = nullptr; }
 				D3D12_HEAP_PROPERTIES hp{}; hp.Type = D3D12_HEAP_TYPE_READBACK;
 				D3D12_RESOURCE_DESC bd{}; bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; bd.Width = need; bd.Height = 1; bd.DepthOrArraySize = 1; bd.MipLevels = 1; bd.SampleDesc.Count = 1; bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-				if (FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&g_rb)))) return false;
+				if (!CaptureOK(dev, dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&g_rb)), "CreateReadbackBuffer")) return false;
 				g_rbSize = need;
 			}
 			return true;
@@ -454,6 +526,15 @@ namespace rs
 		return TerrainHeightKnown(x, y, &z) ? z : fallback;
 	}
 
+	void DepthBeginResize()
+	{
+		std::lock_guard g(g_mu);
+		g_minResourceSerial = g_resourceSerial + 1;
+		g_lastNearCreation = 0;
+		++g_outputEpoch;
+		RS_VERBOSE_LOG("depth retirement: ResizeBuffers boundary; exclude serials below %llu (in-flight references retained until completion)", static_cast<unsigned long long>(g_minResourceSerial));
+	}
+
 	void DepthTick(ID3D12Device* dev, ID3D12CommandQueue* q, const SMCamera& cam, float W, float H)
 	{
 		if (!dev || !q || !cam.hasProj || !std::isfinite(W) || !std::isfinite(H) || W <= 0 || H <= 0) return;
@@ -464,7 +545,17 @@ namespace rs
 			++g_outputEpoch;
 			g_sel = nullptr; g_bad.clear(); g_retryAt.clear();
 			outputW = W; outputH = H;
-			Log("depth preference: actual output %.0fx%.0f; actual half %.1fx%.1f -> nearest core %s %ux%u, preferred depth %ux%u; actual dimensions retained for capture/projection", W, H, W * 0.5f, H * 0.5f, preset.name, preset.width, preset.height, preset.width / 2, preset.height / 2);
+			g_actualW = W; g_actualH = H;
+			RS_VERBOSE_LOG("depth preference: actual output %.0fx%.0f; actual half %.1fx%.1f -> nearest core %s %ux%u, preferred depth %ux%u; actual dimensions retained for capture/projection", W, H, W * 0.5f, H * 0.5f, preset.name, preset.width, preset.height, preset.width / 2, preset.height / 2);
+		}
+		static unsigned seenEpoch = ~0u;
+		const unsigned epoch = g_outputEpoch.load();
+		if (epoch != seenEpoch) {
+			{ std::lock_guard g(g_selMu); g_sel = nullptr; g_bad.clear(); g_retryAt.clear(); g_newestSeen = nullptr; }
+			{ std::lock_guard g(g_viewMu); g_view.reset(); }
+			g_clearHeights = true;
+			seenEpoch = epoch;
+			RS_VERBOSE_LOG("depth retirement: selection and depth view reset for epoch=%u", epoch);
 		}
 		if (!g_workerStarted.exchange(true)) g_worker = new std::thread(WorkerMain);
 		{   // note when the map was opened: the terrain around the camera is still streaming in for a while, so heights are refreshed faster then
@@ -480,12 +571,37 @@ namespace rs
 			if (gen != s_gen) { if (s_gen >= 0) g_clearHeights = true; s_gen = gen; }
 		}
 
-		// 1. finished readback? hand it to the worker
-		if (g_pending && g_fence && g_fence->GetCompletedValue() >= g_fenceVal) {
+		// 1. finished readback? hand it to the worker. A timeout only reports; it never resets in-flight resources.
+		if (g_captureStopped) return;
+		const UINT64 completed = g_fence ? g_fence->GetCompletedValue() : 0;
+		if (g_pending && completed == ~UINT64(0)) {
+			Log("depth capture: device removed while pending, deviceReason=0x%08X; capture stopped", static_cast<unsigned>(dev->GetDeviceRemovedReason()));
+			g_captureStopped = true;
+			return;
+		}
+		if (g_pending && completed < g_fenceVal && GetTickCount() - g_lastSubmit >= 2000 && GetTickCount() - g_lastPendingLog >= 5000) {
+			g_lastPendingLog = GetTickCount();
+			Log("depth capture: pending %lums fence=%llu completed=%llu texture=%llux%u deviceReason=0x%08X; retaining in-flight resources", GetTickCount() - g_lastSubmit, static_cast<unsigned long long>(g_fenceVal), static_cast<unsigned long long>(completed), static_cast<unsigned long long>(g_pw), g_ph, static_cast<unsigned>(dev->GetDeviceRemovedReason()));
+		}
+		if (g_pending && g_fence && completed >= g_fenceVal) {
+			if (g_traceCapture) RS_VERBOSE_LOG("depth capture: fence completed value=%llu", static_cast<unsigned long long>(completed));
 			g_pending = false;
 			void* mapped = nullptr;
-			D3D12_RANGE rr{ 0, static_cast<SIZE_T>(g_prows) * g_pfp.Footprint.RowPitch + static_cast<SIZE_T>(g_pfp.Offset) };
-			if (SUCCEEDED(g_rb->Map(0, &rr, &mapped)) && !g_hasJob.load()) {
+			// GetCopyableFootprints excludes trailing padding after the final row.
+			// Map's exclusive end must describe the bytes we read, not rows * padded pitch.
+			const UINT64 readEnd = g_pfp.Offset + (g_ph - 1ull) * g_pfp.Footprint.RowPitch + g_pw * sizeof(float);
+			if (readEnd > g_rbSize) {
+				Log("depth capture: invalid read range end=%llu allocation=%llu; capture stopped", static_cast<unsigned long long>(readEnd), static_cast<unsigned long long>(g_rbSize));
+				g_captureStopped = true;
+				if (g_pendingRes) { g_pendingRes->Release(); g_pendingRes = nullptr; }
+				return;
+			}
+			D3D12_RANGE rr{ static_cast<SIZE_T>(g_pfp.Offset), static_cast<SIZE_T>(readEnd) };
+			if (g_traceCapture) RS_VERBOSE_LOG("depth capture: mapping range=[%llu,%llu) allocation=%llu", static_cast<unsigned long long>(g_pfp.Offset), static_cast<unsigned long long>(readEnd), static_cast<unsigned long long>(g_rbSize));
+			const HRESULT mapHR = g_rb->Map(0, &rr, &mapped);
+			static DWORD lastMapError = 0;
+			if (FAILED(mapHR) && (!lastMapError || GetTickCount() - lastMapError >= 5000)) { lastMapError = GetTickCount(); CaptureOK(dev, mapHR, "Map readback"); }
+			if (SUCCEEDED(mapHR) && !g_hasJob.load()) {
 				Job j;
 				j.w = static_cast<int>(g_pw); j.h = static_cast<int>(g_ph);
 				j.d.resize(static_cast<size_t>(j.w) * j.h);
@@ -497,6 +613,7 @@ namespace rs
 				j.cam = g_pcam; j.W = g_pW; j.H = g_pH; j.cand = g_pcand;
 				for (int i = 0; i < 3; ++i) j.player[i] = g_pplayer[i];
 				{ std::lock_guard g(g_jmu); g_job = std::move(j); g_hasJob = true; }
+				if (g_traceCapture) RS_VERBOSE_LOG("depth capture: readback handed to worker %llux%u", static_cast<unsigned long long>(g_pw), g_ph);
 			} else if (mapped) { D3D12_RANGE none{ 0, 0 }; g_rb->Unmap(0, &none); }
 			if (g_pendingRes) { g_pendingRes->Release(); g_pendingRes = nullptr; }   // the copy has finished: give the texture back
 		}
@@ -511,13 +628,20 @@ namespace rs
 		{ std::lock_guard g(g_selMu); haveSel = g_sel != nullptr; }
 		const DWORD idleGap = !haveSel ? 100u : (g_sinceOpen < 15000 ? 400u : 3000u);   // every 400 ms for the first 15 s after opening the map, then every 3 s
 		if (!((moved && now - g_lastSubmit >= 66) || now - g_lastSubmit >= idleGap)) return;
+		if (VerboseLogsEnabled()) {
+			static DWORD lastScheduleLog = 0;
+			if (!lastScheduleLog || now - lastScheduleLog >= 5000) {
+				lastScheduleLog = now;
+				RS_VERBOSE_LOG("depth schedule: reason=%s elapsed=%lums idleGap=%lums mapAge=%lums selected=%d moved=%d targetDelta=(%.6g,%.6g,%.6g) cameraDelta=(%.6g,%.6g,%.6g) distanceDelta=%.6g", !haveSel ? "initialization-or-reacquisition" : moved ? "movement" : "scheduled-stationary-refresh", now - g_lastSubmit, idleGap, g_sinceOpen, haveSel, moved, cam.tx-g_lastCam.tx, cam.ty-g_lastCam.ty, cam.tz-g_lastCam.tz, cam.px-g_lastCam.px, cam.py-g_lastCam.py, cam.pz-g_lastCam.pz, cam.dist-g_lastCam.dist);
+			}
+		}
 
 		std::vector<std::pair<ID3D12Resource*, DInfo>> cands;
 		{
 			std::lock_guard g(g_mu);
 			for (auto it = g_held.rbegin(); it != g_held.rend(); ++it) {
 				auto f = g_info.find(*it);
-				if (f != g_info.end()) cands.push_back({ *it, f->second });
+				if (f != g_info.end() && f->second.serial >= g_minResourceSerial) cands.push_back({ *it, f->second });
 			}
 		}
 		if (cands.empty()) {
@@ -534,20 +658,31 @@ namespace rs
 			std::lock_guard g(g_selMu);
 			if (newest != g_newestSeen) { g_newestSeen = newest; g_bad.clear(); g_retryAt.clear(); }   // a new texture appeared: re-evaluate
 			if (g_sel) for (auto& c : cands) if (c.first == g_sel) pick = c.first;
-			if (!pick) for (auto& c : cands) {
-				if (g_bad.count(c.first)) continue;
-				auto retry = g_retryAt.find(c.first);
-				if (retry != g_retryAt.end() && static_cast<LONG>(GetTickCount() - retry->second) < 0) continue;
-				pick = c.first;
-				break;
+			if (!pick) {
+				// Finish the untried pool before revisiting deferred candidates. Otherwise a
+				// short cooldown at low frame rates can starve the bottom of the ranking.
+				for (const auto& c : cands) {
+					if (!g_bad.count(c.first) && !g_retryAt.count(c.first)) { pick = c.first; break; }
+				}
+				if (!pick) {
+					LONG oldestAge = -1;
+					for (const auto& c : cands) {
+						if (g_bad.count(c.first)) continue;
+						const auto retry = g_retryAt.find(c.first);
+						if (retry == g_retryAt.end()) continue;
+						const LONG age = static_cast<LONG>(now - retry->second);
+						// Strict comparison preserves preset/newest ordering for equal deadlines.
+						if (age >= 0 && age > oldestAge) { oldestAge = age; pick = c.first; }
+					}
+				}
 			}
 		}
 		if (!pick) return;
 		static ID3D12Resource* lastPick = nullptr;
 		static unsigned lastPickEpoch = 0;
-		if (pick != lastPick || lastPickEpoch != g_outputEpoch.load()) {
+		if (VerboseLogsEnabled() && (pick != lastPick || lastPickEpoch != g_outputEpoch.load())) {
 			for (const auto& candidate : cands) if (candidate.first == pick) {
-				Log("depth attempt: actual texture %llux%u format=%u; preferred standard half=%ux%u; path=%s", static_cast<unsigned long long>(candidate.second.w), candidate.second.h, static_cast<unsigned>(candidate.second.fmt), preset.width / 2, preset.height / 2,
+				RS_VERBOSE_LOG("depth attempt: actual texture %llux%u format=%u; preferred standard half=%ux%u; path=%s", static_cast<unsigned long long>(candidate.second.w), candidate.second.h, static_cast<unsigned>(candidate.second.fmt), preset.width / 2, preset.height / 2,
 					candidate.second.w == preset.width / 2 && candidate.second.h == preset.height / 2 ? "standard-half" : "fallback-probe");
 				break;
 			}
@@ -555,25 +690,31 @@ namespace rs
 		}
 		{   // take our own reference while the texture is still tracked, so the game thread cannot free it under us
 			std::lock_guard g(g_mu);
-			if (std::find(g_held.begin(), g_held.end(), pick) == g_held.end()) return;
+			if (std::find(g_held.begin(), g_held.end(), pick) == g_held.end() || g_info.at(pick).serial < g_minResourceSerial || epoch != g_outputEpoch.load()) return;
 			pick->AddRef();
 		}
 		const D3D12_RESOURCE_DESC d = pick->GetDesc();
+		g_traceCapture = VerboseLogsEnabled() && (g_lastCaptureTrace == 0 || now - g_lastCaptureTrace >= 5000);
+		if (g_traceCapture) { g_lastCaptureTrace = now; RS_VERBOSE_LOG("depth capture: setup actual=%llux%u", static_cast<unsigned long long>(d.Width), d.Height); }
 		D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
 		UINT rows = 0; UINT64 rowSize = 0, total = 0;
 		dev->GetCopyableFootprints(&d, 0, 1, 0, &fp, &rows, &rowSize, &total);
 		fp.Footprint.Format = DXGI_FORMAT_R32_FLOAT;   // depth plane of a depth+stencil texture
 		if (!EnsureObjects(dev, total)) { pick->Release(); return; }
-		g_al->Reset();
-		g_cl->Reset(g_al, nullptr);
+		if (g_traceCapture) RS_VERBOSE_LOG("depth capture: footprint width=%u height=%u format=%u pitch=%u rows=%u bytes=%llu", fp.Footprint.Width, fp.Footprint.Height, static_cast<unsigned>(fp.Footprint.Format), fp.Footprint.RowPitch, rows, static_cast<unsigned long long>(total));
+		if (!CaptureOK(dev, g_al->Reset(), "allocator Reset") || !CaptureOK(dev, g_cl->Reset(g_al, nullptr), "command list Reset")) { pick->Release(); g_captureStopped = true; return; }
 		D3D12_TEXTURE_COPY_LOCATION src{}; src.pResource = pick; src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX; src.SubresourceIndex = 0;
 		D3D12_TEXTURE_COPY_LOCATION dst{}; dst.pResource = g_rb; dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT; dst.PlacedFootprint = fp;
 		g_cl->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
-		g_cl->Close();
+		if (!CaptureOK(dev, g_cl->Close(), "copy Close")) { pick->Release(); g_captureStopped = true; return; }
 		ID3D12CommandList* lists[] = { g_cl };
+		if (g_traceCapture) RS_VERBOSE_LOG("depth capture: submitting copy");
 		q->ExecuteCommandLists(1, lists);
-		q->Signal(g_fence, ++g_fenceVal);
-		g_pendingEpoch = g_outputEpoch.load();
+		if (g_traceCapture) RS_VERBOSE_LOG("depth capture: copy submitted; signaling fence");
+		const HRESULT signalHR = q->Signal(g_fence, ++g_fenceVal);
+		if (!CaptureOK(dev, signalHR, "queue Signal")) g_captureStopped = true;
+		if (g_traceCapture && SUCCEEDED(signalHR)) RS_VERBOSE_LOG("depth capture: fence signaled value=%llu", static_cast<unsigned long long>(g_fenceVal));
+		g_pendingEpoch = epoch; // epoch used to select this candidate, not a later creation cohort
 		g_pending = true;
 		g_pendingRes = pick;   // reference released when the readback completes
 		g_lastSubmit = now;
@@ -618,7 +759,7 @@ namespace rs
 			auto* r = static_cast<ID3D12Resource*>(in->tex[i]);
 			if (!r) continue;
 			const D3D12_RESOURCE_DESC d = r->GetDesc();
-			g_info[r] = { d.Width, d.Height, d.Format };
+			g_info[r] = { d.Width, d.Height, d.Format, ++g_resourceSerial, GetTickCount() };
 			g_held.push_back(r);
 		}
 	}

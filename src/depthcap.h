@@ -8,6 +8,8 @@ namespace rs
 {
 	// Tracks large depth+stencil D3D12 textures as the game creates them (needs MinHook initialised).
 	bool InstallDepthTracking();
+	// Retire pre-resize candidates without releasing any pending GPU-copy reference.
+	void DepthBeginResize();
 
 	// Call once per frame while the Surface Map overlay is drawn (render thread). Reads the scene depth buffer back asynchronously;
 	// a worker thread turns it into a terrain height grid that is kept while the game runs. W/H = output size in pixels.
