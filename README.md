@@ -46,6 +46,7 @@ Both maps show inner and outer rings around the candidate build point: the playe
 (map centre when unavailable). Surface Map rings and their centre marker share one flat plane at the map target height; terrain does not warp them.
 These settings affect displayed rings only; the resource scan/panel and "Build at the +" summary still use 150m.
 The default mini map zoom is a 100m half-width (200m-wide span), centred on the player. An explicitly saved zoom is honored (60-600m half-width).
+Either inner or outer ring may use -1. Rings matching the verified 150m beacon fallback are green; other radii are yellow.
 The settings save path preserves all five values when visibility or zoom changes. Key bindings remain in `controls.ini`.
 
 ## Requirements

@@ -98,6 +98,11 @@ namespace rs
 			return true;
 		}
 		float RingRadius(float configured) { return configured == -1.f ? kOutpostBeaconBuildRadius : configured; }
+		ImU32 RingColor(float radius, int alpha)
+		{
+			return std::fabs(radius - kOutpostBeaconBuildRadius) < 0.01f
+				? IM_COL32(70, 230, 90, alpha) : IM_COL32(255, 220, 60, alpha);
+		}
 
 		void LoadSettings()
 		{
@@ -430,7 +435,7 @@ namespace rs
 				for (int i = 0; i < 2; ++i) {
 					const float r = rings[i], rp = r * ppm;
 					if (!std::isfinite(rp) || rp > S * 1.5f) continue; // wholly outside the clipped mini map
-					const ImU32 color = i == 0 ? IM_COL32(255, 255, 255, 150) : IM_COL32(255, 255, 255, 85);
+					const ImU32 color = RingColor(r, 220);
 					dl->AddCircle(c, rp, color, 64, i == 0 ? 2.f : 1.5f);
 					char t[24]; FmtDist(t, sizeof(t), r);
 					dl->AddText(ImVec2(c.x + rp * 0.7071f + 2.f, c.y - rp * 0.7071f - 12.f), color, t);
@@ -695,7 +700,7 @@ namespace rs
 					const float R = radii[ri];
 					ImVec2 ring[73];
 					int count = 0;
-					const ImU32 color = ri == 0 ? IM_COL32(255, 255, 255, 230) : IM_COL32(255, 255, 255, 145);
+					const ImU32 color = RingColor(R, 230);
 					auto flush = [&]() {
 						if (!g_menuBlocksMap && count > 1)
 							dl->AddPolyline(ring, count, color, ImDrawFlags_None, ri == 0 ? 2.f : 1.5f);
