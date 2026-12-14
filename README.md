@@ -57,7 +57,7 @@ miniMapInnerRing=-1
 miniMapOuterRing=250
 overlayInnerRing=-1
 overlayOuterRing=250
-miniMapZoom=100
+miniMapZoom=-1
 VerboseLogs=0
 UseGameResourceColors=0
 biomeOverlay=0
@@ -78,7 +78,7 @@ This reads the loaded base record, not reference-specific modifiers on a placed 
 Both maps show inner and outer rings around the candidate build point: the player on the mini map, the cursor-ground point on the Surface Map
 (map centre when unavailable). Surface Map rings and their centre marker share one flat plane at the map target height; terrain does not warp them.
 These settings affect displayed rings only; the resource scan/panel and "Build at the +" summary still use 150m.
-The default mini map zoom is a 100m half-width (200m-wide span), centred on the player. An explicitly saved zoom is honored (60-600m half-width).
+With miniMapZoom=-1 or the key omitted, the minimap half-width is the resolved outer minimap ring plus 100m, capped at 600m. The default 250m ring gives a 350m half-width (700m across). A saved numeric zoom takes precedence.
 The settings save path preserves all listed values when visibility or zoom changes. Key bindings remain in `controls.ini`.
 
 ## Biomes, colors and coordinates

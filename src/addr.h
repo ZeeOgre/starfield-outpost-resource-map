@@ -10,6 +10,8 @@ namespace rs::addr
 {
 	enum Id : std::uint32_t
 	{
+		ScaleformComposite = 145827, // 1.16.244: pass that blends the Scaleform movie over the scene
+		FindPassResource = 145523, // read-only render-graph resource lookup used by that pass
 		GridSurfaceCoordinate = 51765, // 1.16.244 RVA 78D660: G, surface output, context, int32 XY
 		SurfaceCoordinateAngles = 124762, // 1.16.244 RVA 2332410: double[2] output, surface coordinate
 		ResolveReferenceHandle = 35643, // 1.16.244 RVA 2B6860: bool(const uint32*, owned-reference*)

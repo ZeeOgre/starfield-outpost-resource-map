@@ -33,7 +33,7 @@ Default settings:
 panel=0
 miniMap=0
 surfaceMap=1
-miniMapZoom=100
+miniMapZoom=-1
 miniMapInnerRing=-1
 miniMapOuterRing=250
 overlayInnerRing=-1
@@ -52,8 +52,7 @@ a successful read is green; other radii are yellow. Green wins on overlap. This 
 record, not placed-reference modifiers; curve properties are unsupported. WRBR is not used.
 Both rings surround the player on the mini map and cursor-ground point (or map center) on the
 Surface Map. Surface Map rings and center marker share one flat map-target plane.
-The resource panel/scan remains 150m. Default zoom is a 100m half-width (200m span); saved zoom
-is honored within 60-600m. Invalid values retain defaults or the previous valid value.
+The resource panel/scan remains 150m. With miniMapZoom=-1 or the key omitted, the minimap half-width is the resolved outer minimap ring plus 100m, capped at 600m. The default 250m ring gives a 350m half-width (700m across). A saved numeric zoom takes precedence. Invalid values retain defaults or the previous valid value.
 
 COLORS AND BIOMES
 UseGameResourceColors=0 keeps the plugin palette; 1 uses loaded native resource colors with

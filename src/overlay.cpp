@@ -47,6 +47,48 @@ namespace rs
 			return "nonstandard output";
 		}
 
+		using CompositeFn = void (*)(void*, void*, void*);
+		using FindPassResourceFn = const unsigned char* (*)(void*, const void*);
+		CompositeFn originalComposite = nullptr;
+		FindPassResourceFn findPassResource = nullptr;
+
+		// Verified from the two input lookups and viewport setup in the 1.16.244 composite.
+		// Sample the read-only graph on its recording thread. Never retain a graph pointer.
+		void TraceComposite(void* pass)
+		{
+			static std::atomic<ULONGLONG> nextSample{ 0 };
+			auto due = nextSample.load(std::memory_order_relaxed);
+			const auto now = GetTickCount64();
+			if (now < due || !nextSample.compare_exchange_strong(due, now + 5000)) return;
+			__try {
+				auto* args = static_cast<void**>(pass);
+				auto* desc = static_cast<unsigned char*>(args[0]);
+				auto* entries = desc + 0x10;
+				if (*reinterpret_cast<const int*>(desc + 8) >= 0)
+					entries = *reinterpret_cast<unsigned char**>(entries);
+				const auto* ui = findPassResource(args[1], entries);
+				const auto* output = findPassResource(args[1], entries + 0x20);
+				if (ui && output) {
+					RS_VERBOSE_LOG("surface composite: UI input=%p output=%p outputSize=%ux%u RTV table=%p",
+						static_cast<const void*>(ui), static_cast<const void*>(output),
+						*reinterpret_cast<const UINT*>(output + 0x14), *reinterpret_cast<const UINT*>(output + 0x18),
+						*reinterpret_cast<void* const*>(output + 8));
+				} else {
+					RS_VERBOSE_LOG("surface composite: graph input available=%d output available=%d", ui != nullptr, output != nullptr);
+				}
+			} __except (EXCEPTION_EXECUTE_HANDLER) {
+				nextSample.store(~ULONGLONG{0});
+				Log("surface composite: graph trace unavailable, disabling trace");
+			}
+		}
+
+		void HookComposite(void* renderer, void* graph, void* pass)
+		{
+			InFlight inflight;
+			if (!g_stopping && VerboseLogsEnabled() && SurfaceMapOpen()) TraceComposite(pass);
+			originalComposite(renderer, graph, pass);
+		}
+
 		PresentFn oPresent = nullptr;
 		ExecFn    oExec = nullptr;
 		ResizeFn  oResize = nullptr;
@@ -77,7 +119,7 @@ namespace rs
 
 		bool     g_panelOn = false;          // the Outpost Resources panel (off by default)
 		bool     g_miniVisible = false;
-		float    g_zoomMini = 100.f;          // half-width of the mini map in metres (zoom keys)
+		float    g_zoomMini = -1.f;          // half-width of the mini map in metres (zoom keys)
 		std::atomic<bool> g_smEnabled{ true };   // draw resources over the in-game Surface Map (also switched by the game-menu button on the UI thread)
 		bool     g_smActive = false;          // surface map open (and the overlay on) this frame
 		bool g_mapCoordinates = false, g_coordinateDMS = false;
@@ -85,7 +127,7 @@ namespace rs
 
 		// ---- settings: which views are open, remembered in Documents\My Games\Starfield\SFSE\OutpostResourceMap\settings.ini
 		// so they come back after a restart and after a hot reload. Written only when something changed; a missing or damaged file means defaults.
-		struct Settings { bool panel = false, mini = false, surface = true; float zoom = 100.f; float miniInner = -1.f, miniOuter = 250.f, overlayInner = -1.f, overlayOuter = 250.f; bool verbose = false, gameColors = false, mapCoordinates = false, coordinateDMS = false, biome = false; };
+		struct Settings { bool panel = false, mini = false, surface = true; float zoom = -1.f; float miniInner = -1.f, miniOuter = 250.f, overlayInner = -1.f, overlayOuter = 250.f; bool verbose = false, gameColors = false, mapCoordinates = false, coordinateDMS = false, biome = false; };
 		Settings g_savedSettings;
 		float g_miniInner = -1.f, g_miniOuter = 250.f, g_overlayInner = -1.f, g_overlayOuter = 250.f;
 		Settings CurrentSettings() { return { g_panelOn, g_miniVisible, g_smEnabled, g_zoomMini, g_miniInner, g_miniOuter, g_overlayInner, g_overlayOuter, VerboseLogsEnabled(), UseGameResourceColors(), g_mapCoordinates, g_coordinateDMS, BiomeOverlayEnabled() }; }
@@ -106,6 +148,10 @@ namespace rs
 		float RingRadius(float configured, bool outer)
 		{
 			return configured == -1.f ? (outer ? g_beaconRadius.metres : kOutpostBeaconBuildRadius) : configured;
+		}
+		float MiniMapHalfWidth()
+		{
+			return g_zoomMini == -1.f ? std::clamp(RingRadius(g_miniOuter, true) + 100.f, 60.f, 600.f) : g_zoomMini;
 		}
 		bool MatchesBeacon(float radius)
 		{
@@ -173,7 +219,7 @@ namespace rs
 				else if (key == "biomeOverlay") { float v; if (ParseSettingNumber(val, v) && (v == 0.f || v == 1.f)) SetBiomeOverlay(v == 1.f); }
 				else if (key == "UseGameResourceColors") { float v; if (ParseSettingNumber(val, v) && (v == 0.f || v == 1.f)) SetUseGameResourceColors(v == 1.f); }
 				else if (key == "VerboseLogs") { float v; if (ParseSettingNumber(val, v) && (v == 0.f || v == 1.f)) SetVerboseLogs(v == 1.f); }
-				else if (key == "miniMapZoom") { float z; if (ParseSettingNumber(val, z) && z >= 60.f && z <= 600.f) g_zoomMini = z; }
+				else if (key == "miniMapZoom") { float z; if (ParseSettingNumber(val, z) && (z == -1.f || (z >= 60.f && z <= 600.f))) g_zoomMini = z; }
 				else {
 					float* radius = key == "miniMapInnerRing" ? &g_miniInner : key == "miniMapOuterRing" ? &g_miniOuter
 						: key == "overlayInnerRing" ? &g_overlayInner : key == "overlayOuterRing" ? &g_overlayOuter : nullptr;
@@ -495,7 +541,7 @@ namespace rs
 		void DrawMiniMap()
 		{
 			ImGuiIO& io = ImGui::GetIO();
-			const float half = g_zoomMini;
+			const float half = MiniMapHalfWidth();
 			const float S = 300.f;
 			MapView mv;
 			GetMapView(mv, half * 1.45f, 0.f, 0.f, S * 1.45f);   // request the corners too: the rotated square needs a larger area
@@ -733,8 +779,6 @@ namespace rs
 			if (rebuild) {
 				// Draw cached biome coverage underneath the resource quads; same terrain/visibility path.
 				mv.cells.insert(mv.cells.begin(), mv.biomeCells.begin(), mv.biomeCells.end());
-				// keep clear of the game's own UI: info panel (left), side tab, bottom prompts
-				const float uiX = W * 0.25f, uiY0 = H * 0.04f, uiY1 = H * 0.76f, uiY2 = H * 0.90f;
 				// Neighbouring squares of one color in the same row are joined into one wider quad (up to 8 cells, ends at their own heights) while the squares are only a few pixels wide;
 				// zoomed in they stay separate, so every square follows the terrain. GetMapView emits cells row by row inside each chunk, so no sorting is needed.
 				// cheap cull first: project each square at the target's height; the terrain can move it on screen by a limited amount, so only clearly off-screen ones go
@@ -761,7 +805,7 @@ namespace rs
 					ImVec2 mid;
 					if (!pr.Project(0.5f * (wx0 + wx1), wy + run.s * 0.5f, zm, mid)) return;
 					if (mid.x < -60.f || mid.x > W + 60.f || mid.y < -60.f || mid.y > H + 60.f) return;
-					if ((mid.x < uiX && mid.y > uiY0 && mid.y < uiY1) || mid.y > uiY2) return;
+					if (mid.y > H * 0.90f) return;
 					SmQuad q;
 					if (!pr.Project(wx0, wy, run.z0, q.p[0]) || !pr.Project(wx1, wy, run.z1, q.p[1]) || !pr.Project(wx1, wy + run.s, run.z1, q.p[2]) || !pr.Project(wx0, wy + run.s, run.z0, q.p[3])) return;
 					q.col = (run.color & 0x00FFFFFF) | ((run.color >> 24) == 0x40 ? 0x40000000 : 0xAA000000);
@@ -780,7 +824,7 @@ namespace rs
 								if (!pr.Project(qx + s * 0.5f, qy + s * 0.5f, qz, mid)) continue;
 								if (depth && DepthHidden(*depth, qx + s * 0.5f, qy + s * 0.5f, qz)) continue;
 								if (mid.x < -60.f || mid.x > W + 60.f || mid.y < -60.f || mid.y > H + 60.f) continue;
-								if ((mid.x < uiX && mid.y > uiY0 && mid.y < uiY1) || mid.y > uiY2) continue;
+								if (mid.y > H * 0.90f) continue;
 								SmQuad q;
 								if (!pr.Project(qx, qy, qz, q.p[0]) || !pr.Project(qx + s, qy, qz, q.p[1]) || !pr.Project(qx + s, qy + s, qz, q.p[2]) || !pr.Project(qx, qy + s, qz, q.p[3])) continue;
 								q.col = (c.color & 0x00FFFFFF) | ((c.color >> 24) == 0x40 ? 0x40000000 : 0xAA000000);
@@ -807,15 +851,23 @@ namespace rs
 					// A prompt over the map (fast travel...) is a centred box: leave that area free so the squares do not cover it.
 					static std::vector<SmQuad> s_visible;
 					const std::vector<SmQuad>* quads = &s_quads;
-					if (g_menuBlocksMap) {
-						const float px0 = W * 0.29f, px1 = W * 0.71f, py0 = H * 0.27f, py1 = H * 0.62f;   // tall enough for the biggest prompt seen (Custom Destination)
-						s_visible.clear();
-						for (const SmQuad& q : s_quads) {
-							const float cx = 0.5f * (q.p[0].x + q.p[2].x), cy = 0.5f * (q.p[0].y + q.p[2].y);
-							if (!(cx > px0 && cx < px1 && cy > py0 && cy < py1)) s_visible.push_back(q);
-						}
-						quads = &s_visible;
+					// The planet card is positioned within the centered UI canvas on ultrawide.
+					const float canvasWidth = std::min(W, H * (16.f / 9.f));
+					const float canvasLeft = (W - canvasWidth) * 0.5f;
+					const float cardLeft = canvasLeft + canvasWidth * 0.02f;
+					const float cardRight = canvasLeft + canvasWidth * 0.26f;
+					auto overlaps = [](const SmQuad& q, float left, float top, float right, float bottom) {
+						const auto [x0, x1] = std::minmax({q.p[0].x, q.p[1].x, q.p[2].x, q.p[3].x});
+						const auto [y0, y1] = std::minmax({q.p[0].y, q.p[1].y, q.p[2].y, q.p[3].y});
+						return x1 >= left && x0 <= right && y1 >= top && y0 <= bottom;
+					};
+					s_visible.clear();
+					for (const SmQuad& q : s_quads) {
+						if (overlaps(q, cardLeft, H * 0.04f, cardRight, H * 0.76f)) continue;
+						if (g_menuBlocksMap && overlaps(q, W * 0.29f, H * 0.27f, W * 0.71f, H * 0.62f)) continue;
+						s_visible.push_back(q);
 					}
+					quads = &s_visible;
 					const ImVec2 uv = ImGui::GetFontTexUvWhitePixel();
 					for (size_t base = 0; base < quads->size(); base += 8000) {   // batches keep the vertex count of one reserve small
 						const size_t n = std::min<size_t>(8000, quads->size() - base);
@@ -1080,8 +1132,8 @@ namespace rs
 						MapSetInterest(false, 0, 0, 0);
 					} else {
 						const bool zoomOk = g_miniVisible && !g_smActive;   // +/- only act on the mini map
-						for (int i = act[kPadZoomIn]; i > 0; --i) if (zoomOk) g_zoomMini = std::max(60.f, g_zoomMini * 0.8f);        // zoom in
-						for (int i = act[kPadZoomOut]; i > 0; --i) if (zoomOk) g_zoomMini = std::min(600.f, g_zoomMini * 1.25f);   // zoom out
+						for (int i = act[kPadZoomIn]; i > 0; --i) if (zoomOk) g_zoomMini = std::max(60.f, MiniMapHalfWidth() * 0.8f);        // zoom in
+						for (int i = act[kPadZoomOut]; i > 0; --i) if (zoomOk) g_zoomMini = std::min(600.f, MiniMapHalfWidth() * 1.25f);   // zoom out
 						for (int i = act[kPadCycle]; i > 0; --i) MapCycleFilter();
 						if (!g_smActive && g_panelOn) Update(g_snap);   // only the outpost panel needs the snapshot
 						__try { Render(sc); } __except (EXCEPTION_EXECUTE_HANDLER) { g_failed = true; Log("overlay: exception while rendering, disabled"); }
@@ -1196,6 +1248,13 @@ namespace rs
 			if (MH_CreateHook(presentAddr, reinterpret_cast<void*>(&HookPresent), reinterpret_cast<void**>(&oPresent)) != MH_OK) break;
 			if (MH_CreateHook(resizeAddr, reinterpret_cast<void*>(&HookResize), reinterpret_cast<void**>(&oResize)) != MH_OK) break;
 			if (MH_CreateHook(execAddr, reinterpret_cast<void*>(&HookExec), reinterpret_cast<void**>(&oExec)) != MH_OK) break;
+			if (VerboseLogsEnabled()) {
+				auto pass = reinterpret_cast<void*>(addr::Resolve(addr::ScaleformComposite));
+				findPassResource = reinterpret_cast<FindPassResourceFn>(addr::Resolve(addr::FindPassResource));
+				const bool hooked = pass && findPassResource && MH_CreateHook(pass, reinterpret_cast<void*>(&HookComposite),
+					reinterpret_cast<void**>(&originalComposite)) == MH_OK;
+				RS_VERBOSE_LOG("surface composite: native pass trace %s", hooked ? "installed" : "unavailable");
+			}
 			if (MH_EnableHook(MH_ALL_HOOKS) != MH_OK) break;
 			ok = true;
 		} while (false);
