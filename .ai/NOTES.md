@@ -132,7 +132,71 @@ NiCamera child (matched by the RTTI vtable) -> world transform at +0x80, whose f
 `src/keybinds.cpp` reads `Documents\My Games\Starfield\SFSE\OutpostResourceMap\controls.ini` once at start-up (the file is written with the defaults when it is missing and
 never rewritten, so a user's edits stay). Actions: `panel` (F1), `miniMap` (F2), `zoomIn` (Num+), `zoomOut` (Num-), `cycleResource` (Num.). A key is a name (`F1`..`F24`, letters, digits,
 `Num0`..`Num9`, `Num+ Num- Num* Num/ Num.`, a few named keys) or a raw virtual-key code (`0x75`); empty or `None` switches the action off. A bad value is logged and the default kept.
-- The panel key has two jobs: while the Surface Map is open it switches the resource squares on the map, otherwise it switches the Outpost Resources panel.
-- The 4 ms polling thread in `overlay.cpp` latches presses for exactly the bound keys; each frame the presses are copied into a local table, so two actions may share a key.
-- The hints drawn on screen (panel footer, Surface Map banner) are built from `KeyName()` of the current bindings; an unbound action is left out of the hint.
+- The panel key has two jobs: while the Surface Map is open it switches the resource squares on the map (held like the Resources button, so the button fills; it is the same tracker as the pad button, `SurfaceHoldPoll`), otherwise it switches the Outpost Resources panel.
+- The 4 ms polling thread in `overlay.cpp` counts presses per action (keyboard) and polls the controller (`gamepad.cpp`) on the same thread; each frame the counts are drained.
+- The key hints are no longer drawn by ImGui: they are buttons in the game's own button bars (see "Menu movies"), built from `KeyName()` / `PadName()` of the current bindings.
 - `F11` (hot reload, dev build only) is fixed and not part of this file. The old on-screen log (F7) was removed; the log file is the only log.
+
+### Controller
+`pad_*` lines in the same file (all optional, defaults in code): `pad_enabled`, `pad_require_scanner`, `pad_panel=LT`, `pad_miniMap=RT`, `pad_zoomIn=DPad_Up`, `pad_zoomOut=DPad_Down`,
+`pad_cycle=R3`, `pad_surface=LB`, `pad_hold_ms=500`, `pad_trigger_press=120`, `pad_trigger_release=60`, `pad_labels=xbox|playstation`. A binding is up to three names joined with `+`.
+- XInput is loaded at run time (`xinput1_4`, then `1_3`, `9_1_0`) and slots 0-3 are probed every 1.5 s while no pad is connected, so a pad plugged in later works. The first snapshot after a connect
+  or a focus change only records the state (a held button never fires). Triggers use hysteresis (press 120, release 60). Nothing fires while the game window is not focused.
+- The plugin only reads the pad: the game still gets every press. LT / RT fire weapons, so the gameplay actions only count while the scanner (`MonocleMenu`) is open and no other menu is up.
+- Surface Map, `pad_surface`: a press under 250 ms is a tap (cycle the resource), holding for `pad_hold_ms` completes a hold (switch the squares); letting go in between does nothing.
+  The fill of the game's button is stepped by hand while LB is held (the game only animates it for the mouse).
+  The button is only followed while the map is open with no prompt over it, and only for a press that began then (`PadSurfaceActive`): LB held in gameplay or already held when the map opens does nothing. The fill starts after the tap window (250 ms).
+- Not verified: Steam Input (a custom layout can change what XInput reports), DualSense / Switch pads without Steam Input or DS4Windows (invisible to XInput), the Game Pass build.
+
+## Menu movies (the game's own buttons)
+**Read `.ai/SCALEFORM.md` before changing this code**: it holds the rules (never copy managed values, never read strings, game threads only, guard every call) and the history of the crashes.
+Code: `src/scaleform.*` (guarded access to the movies) and `src/menuui.cpp` (the features).
+- **Surface Map and planet map share one movie** (`StarMap::StarMapMenu`). Its root holds the hint bar (`ButtonHintBar_mc`), `SurfaceMap_mc` and `BodyInspect_mc`, each with its own `PlanetData_mc` (the left info panel).
+  The planet map's panel shows `Scan_mc` (the beige hold button, labelled RESOURCES there) and the tall background `BGLarge_mc`; the Surface Map's copy has `Scan_mc` built but hidden and uses `BGSmall_mc`.
+  We show `Scan_mc` + `BGLarge_mc`, hide `BGSmall_mc`, relabel the button (`HoldButton_mc.HoldButtonHint_mc.Label_mc.LabelInstance_mc.Label_tf`) and set the key-cap text (`PCButton_mc.ButtonInstance_mc.PCButton_tf`).
+  Reopening the map resets all of it, so it is re-applied whenever `Scan_mc.visible` is false (checked every 100 ms); the texts are only written again when the key bindings or the input device change.
+- **The hold animation** is the button's own timeline (61 frames), measured with the mouse: idle 20; pressing plays 1..10 (the press-in) and sets `Held`; the gold itself is the child clip `HoldAnimClip_mc` (its `ExecuteButtonBackground_mc` grows from width 1 to 320 over its frames 2..27, then 28..34 flash; frame 1 at rest), which the game starts while the button waits on frame 10; then 31..38 play, at 39 `Held` drops and 40 is full gold; letting go early plays 11..20. The game runs it for mouse input;
+  the end of the hold (38 -> 39 with `Held`) is our click. Holding the mouse button keeps repeating the hold about once a second, so we toggle once and wait for the idle frames.
+  When the squares are on, the resting frame is set to 40 (gold), otherwise 20. The controller / keyboard hold parks the button on frame 10 and steps `HoldAnimClip_mc` through 2..27 by progress; on completion it plays the clip from 28 and the button from 31 (the game's own finish), and puts the clip back on frame 1.
+- **Clicks**: the map places a marker on any left click, including one on the panel. The map menu's `BSInputEventUser` base (+0x10, `ShouldHandleEvent` is slot 1) is hooked and mouse-button events over the button
+  rectangle (planet-map position, scaled by the window height) are reported as not handled while the Surface Map is open. The button's own fill still works.
+- **Hint bar entry on the Surface Map**: the map's hint bar (`ButtonHintBar_mc.HintBar_mc`) is the same shared button bar class as the scanner's, so the "cycle resources" entry is a button of our own (same method as the scanner buttons below). The game's spare
+  slots are not used: the `ZoomIn` slot flashes whenever the mouse wheel zooms, which made the cycle hint flash while scrolling.
+- **Scanner hint buttons** (and the map's cycle entry): the scanner's bar (`ButtonBar_mc`, class `MonocleButtonBar`, sealed: no extra members) has six `BasicButton` clips and no spare. We create a `BasicButton` (instance name `ORM_Panel` / `ORM_Mini` / `ORM_Cycle`)
+  and a `Shared.Components.ButtonControls.ButtonData.ButtonBaseData`, call the bar's `addChild` and `AddButtonWithData`, then `RefreshButtons`. The game rebuilds its button list whenever the target changes
+  (`UpdateButtonData`), which drops ours from the bar's manager: `MyButtonManager.NumButtons` is read every frame and our clips are registered again when it differs from what we left. Their key-caps are set from the bindings
+  and the PC / console cap is chosen by the last input device.
+- **Order on the bars**: the bar lays its buttons out in the order of its manager's list (`GetButtonByIndex`, skipping buttons that are not visible), so ours would land behind the game's last button, BACK. The list cannot be
+  edited entry by entry (`RemoveButton` calls `Array.removeAt`, which throws in the game's script engine; `ButtonsA` is private). Moving the clips after the layout flickers: the game lays the bar out again every few frames and draws
+  before our hook runs. So `ComposeOrder` (menuui.cpp) empties the list (`ClearButtons`) and adds the same clips again through the **bar's** `AddButton` (it also attaches the change listener): [game buttons but the last, ours, the last].
+  It runs when the game has rebuilt its list (the count differs). A clip keeps its data, nothing is created.
+- **Our button data needs an event list.** The bar's `ProcessUserEvent` asks every button, in list order, to handle each key event (`HandleUserEvent` -> `Data.UserEvents.CallForMatchingData`). A `ButtonBaseData` made without arguments has no
+  `UserEvents`, so that call throws and the loop stops: with ours in front of BACK, the scanner could not be closed. Our data is made as `ButtonBaseData(text, UserEventData("ORM_Unused", undefined))` (`Obj::Create` takes constructor arguments).
+- **Key caps**: with a valid event list the game's own `UpdateButtonText` runs (it sets the PC cap from the key bound to the event, and shows the PC or the console cap by `KeyHelper.usingController`). Our caps are set with the cap
+  clip's own `SetText` (`PCButton_mc.ButtonInstance_mc`, `ConsoleButton_mc.ButtonInstance_mc`), which also sizes the key box to the text; writing into the inner text field leaves the box as it was. After a width changes, the bar is laid out again.
+- **Clicks on the map's hint bar** reach the map and place a marker (also for the game's own hints, FAST TRAVEL TO SHIP and BACK). `HookShouldHandle` refuses mouse button events over the Resources button and over the hint bar strip; a click on our
+  cycle hint is detected from the left button and the hint's hover state (`MapHintClick`). While a prompt is open the bar is still kept in order, the button and the click handling pause.
+- **Threads and hooks**: the Surface Map work runs inside the Surface Map state update; the scanner work runs right after the scanner menu's own per-frame function (vtable slot 9, found with a call-count probe), on the thread
+  the game ticks it on. Both take one lock (`try_lock`, skip the frame when busy). Nothing touches a movie from the render hook. Any fault is counted; after three the features switch themselves off and log one line.
+- Tools for exploring the game's interface files live in `.ai/tools/` (see the next section); the member / display-list dumper we used is not part of the repository.
+
+## Controller caps and the game's button font (src/keybinds.cpp `PadGlyphs`, src/menuui.cpp)
+- The controller key cap of a hint button (`ConsoleButton_tf`) is drawn with the font `$Controller_Buttons` ("Genesis Controller  Buttons", from `interface/fonts_en.swf`): **every letter is an icon**. Writing "LT" shows the icons of `L` and `T`
+  (RB and a left arrow). The caps therefore get one letter per button, `+` between the buttons of a chord.
+- Xbox: A B C D = A B X Y, G = LB, L = RB, I = LT, N = RT, F / K = left / right stick, H / M = left / right stick click, O = menu, E = view, T U V W = arrows left right down up.
+  PlayStation: g m j o = L1 R1 L2 R2, a b c d = cross triangle square circle, f / l = L3 / R3, e = share. (Other letters hold variants: D-pad pictures q..w, combined shoulder + trigger pills, a touchpad.)
+- **Which caps to show (key or controller)** follows the game: `uiController` on a menu's root object is 0 while the keyboard / mouse was used last and 2 after any controller input (measured on 1.16.244, Xbox pad; `uiPlatform` stays 0).
+  The native input device manager shows the same state in a byte at +0x60 (0xFF keyboard / mouse, 0 controller). `menuui.cpp` reads `uiController` from the scanner's or the map's own root every frame. Guessing from Windows input does not work:
+  `GetLastInputInfo` also ticks for synthetic key / mouse events that follow controller use (Steam Input, drivers), so the hints flipped back when a stick was released.
+- Found by drawing every glyph of the font (`fontglyphs.js`) and matching the letters in the screenshot of the wrong caps. The PC caps (`PCButton_tf`) are plain text.
+- **Menu layout is 16:9**: the game lays its menus out in a 16:9 area centered on the screen. On a 21:9 screen they sit between side bars (at 3440 x 1440 the panels are shifted right by 440 px), so any screen position taken from a fraction of the full width is wrong there;
+  use the 16:9 area (width = min(W, H * 16 / 9), left edge = (W - width) / 2). The squares' keep-out areas in `src/overlay.cpp` still use the full width.
+
+## Tools for the game's interface files (.ai/tools/)
+Read-only helpers run with Node; they read the user's own Starfield install and write only where told. Never commit what they extract (the game's SWFs, fonts, dumps): keep it in a git-ignored folder such as `research_notes/`.
+- `ba2tool.js <Starfield - Interface.ba2> list|extract <regex> [outdir]`: lists or extracts files of the interface archive (menus are `interface/*.swf`, fonts `interface/fonts_en.swf`, `fontconfig_en.txt` maps font names).
+- `swfinfo.js <file.swf>`: tag counts, exported symbols and the ActionScript string pool of a SWF (class, member and event names).
+- `abcdis.js <file.swf> <class regex>`: a small ActionScript bytecode disassembler for the classes whose name matches: methods, traits and the code of each. This is how the button manager, the bar layout and the event loop were read
+  (the answers to "why does RemoveButton fail" and "why can the scanner not be closed"). Output goes to the screen: keep it, like extracted SWFs, out of the repository.
+- `fontglyphs.js <fonts.swf> <font name part> <out.png> [first glyph] [count]`: draws a font's glyphs in a grid (16 per row; `CELL` / `COLS` environment variables size it) and prints the characters in order.
+- `minidump-stack.js`: reads a crash dump (see `.ai/SCALEFORM.md`).
