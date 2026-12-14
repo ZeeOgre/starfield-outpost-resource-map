@@ -11,7 +11,10 @@ set(CORE_SOURCES
   src/beacon.cpp
   src/addr.cpp
   src/camera.cpp
+  src/gamepad.cpp
   src/keybinds.cpp
+  src/menuui.cpp
+  src/scaleform.cpp
   src/overlay.cpp
   src/resources.cpp
   src/surfacemap.cpp
