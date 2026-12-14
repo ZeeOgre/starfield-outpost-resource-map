@@ -1079,8 +1079,12 @@ namespace rs
 				RS_VERBOSE_LOG("coordinate cache: reset generation=%d planet=%08X world=%p; native 100m center lattice", generation, planet, reinterpret_cast<void*>(world));
 			}
 			unsigned newQueries = 0, cacheHits = 0;
+			// Retain only this poll's player/selected stencils (at most ten nodes with verbose probes).
+			std::vector<std::uint64_t> activeNodes;
+			activeNodes.reserve(10);
 			auto nodeAt = [&](int gx, int gy, AngularNode& out) {
 				const auto key = (std::uint64_t(static_cast<std::uint32_t>(gx)) << 32) | static_cast<std::uint32_t>(gy);
+				activeNodes.push_back(key);
 				const auto found = nodes.find(key);
 				if (found != nodes.end()) { out = found->second; ++cacheHits; return true; }
 				const float center[3] = { (gx + 0.5f) * 100.f, (gy + 0.5f) * 100.f, 0.f };
@@ -1128,13 +1132,17 @@ namespace rs
 				// Unvalidated models remain diagnostic; the checked model takes the fast path above.
 				RS_VERBOSE_LOG("coordinate method: role=%s selected=%s fitAvailable=%d independentChecks=%u insideAnchorTriangle=%d fitVsGridRadians=%.12g fitLat(Y)=%.9f fitLon(X)=%.9f gridInterpolationLat(Y)=%.9f gridInterpolationLon(X)=%.9f generation=%d", role, "cached-grid-interpolation", fitAvailable, calibration.checks, inside, fitDelta, fitLat, fitLon, gridLat, gridLon, generation);
 				AngularNode raw{};
-				const bool rawValid = nodeAt(BiomeGrid(xyz[0]), BiomeGrid(xyz[1]), raw);
+				const bool rawValid = VerboseLogsEnabled() && nodeAt(BiomeGrid(xyz[0]), BiomeGrid(xyz[1]), raw);
 				RS_VERBOSE_LOG("coordinate estimate: role=%s xyz=(%.3f,%.3f,%.3f) Lat(Y)=%.9f Lon(X)=%.9f nativeGridValid=%d nativeLat(Y)=%.9f nativeLon(X)=%.9f stencil=(%d,%d)..(%d,%d) weights=(%.6f,%.6f,%.6f,%.6f) planet=%08X generation=%d source=estimated-native-centers-see-coordinate-method; estimate, accuracy unverified", role, xyz[0], xyz[1], xyz[2], out.latitude, out.longitude, rawValid, raw.lat, raw.lon, x0, y0, x0+1, y0+1, weights[0], weights[1], weights[2], weights[3], planet, generation);
 			};
 			float xyz[3]{}; bool position = true;
 			for (int i = 0; i < 3; ++i) position = Rd(ref + off::kRefLocationX + i*4, xyz[i]) && position;
 			if (position) estimate("player", xyz, player);
 			if (wantSelected) estimate("cursor-or-center", request.xyz, selected);
+			for (auto it = nodes.begin(); it != nodes.end();) {
+				if (std::find(activeNodes.begin(), activeNodes.end(), it->first) == activeNodes.end()) it = nodes.erase(it);
+				else ++it;
+			}
 			RS_VERBOSE_LOG("coordinate cache: generation=%d nodes=%zu newQueries=%u hits=%u playerValid=%d selectedValid=%d; successful nodes reused across map views", generation, nodes.size(), newQueries, cacheHits, player.valid, selected.valid);
 		} else {
 			RS_VERBOSE_LOG("coordinate estimate: context unavailable generation=%d; no geographic estimate published", generation);
@@ -1493,13 +1501,20 @@ namespace rs
 
 		// Biome membership is sampled once per native 100m grid cell in the existing resource pass.
 		if (wantCells && BiomeOverlayEnabled()) {
-			for (const auto& [key, id] : g_biomeCells) {
-				const float wx = static_cast<int>(key >> 32) * 100.f;
-				const float wy = static_cast<int>(static_cast<std::uint32_t>(key)) * 100.f;
-				if (wx > mx + half || wx + 100.f < mx - half || wy > my + half || wy + 100.f < my - half) continue;
-				if (clip && (wx + 100.f < clip[0] || wx > clip[2] || wy + 100.f < clip[1] || wy > clip[3])) continue;
-				const auto entry = g_biomes.find(id);
-				if (entry != g_biomes.end()) out.biomeCells.push_back({ wx - mx, wy - my, 100.f, entry->second.color });
+			const float minX = clip ? std::max(mx - half, clip[0]) : mx - half;
+			const float maxX = clip ? std::min(mx + half, clip[2]) : mx + half;
+			const float minY = clip ? std::max(my - half, clip[1]) : my - half;
+			const float maxY = clip ? std::min(my + half, clip[3]) : my + half;
+			// Probe visible grid keys, not every accumulated membership entry on each frame.
+			if (minX <= maxX && minY <= maxY) for (int gx = BiomeGrid(minX) - 1; gx <= BiomeGrid(maxX); ++gx) {
+				for (int gy = BiomeGrid(minY) - 1; gy <= BiomeGrid(maxY); ++gy) {
+					const auto cell = g_biomeCells.find(Layer::CK(gx, gy));
+					if (cell == g_biomeCells.end()) continue;
+					const float wx = gx * 100.f, wy = gy * 100.f;
+					if (wx + 100.f < minX || wy + 100.f < minY) continue;
+					const auto entry = g_biomes.find(cell->second);
+					if (entry != g_biomes.end()) out.biomeCells.push_back({ wx - mx, wy - my, 100.f, entry->second.color });
+				}
 			}
 		}
 

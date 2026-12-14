@@ -203,7 +203,12 @@ namespace rs
 			&& std::fabs(s.zoom - g_savedSettings.zoom) < 0.01f
 			&& s.miniInner == g_savedSettings.miniInner && s.miniOuter == g_savedSettings.miniOuter
 			&& s.overlayInner == g_savedSettings.overlayInner && s.overlayOuter == g_savedSettings.overlayOuter && s.verbose == g_savedSettings.verbose && s.gameColors == g_savedSettings.gameColors && s.mapCoordinates == g_savedSettings.mapCoordinates && s.coordinateDMS == g_savedSettings.coordinateDMS && s.biome == g_savedSettings.biome) return;
-			if (WriteSettings(s)) g_savedSettings = s;
+			static bool writeFailed = false;
+			static DWORD lastFailure = 0;
+			const DWORD now = GetTickCount();
+			if (writeFailed && now - lastFailure < 5000) return;
+			if (WriteSettings(s)) { g_savedSettings = s; writeFailed = false; }
+			else { writeFailed = true; lastFailure = now; } // Keep dirty state; retry at most once per five seconds.
 		}
 
 		void SrvAlloc(ImGui_ImplDX12_InitInfo* info, D3D12_CPU_DESCRIPTOR_HANDLE* cpu, D3D12_GPU_DESCRIPTOR_HANDLE* gpu)
@@ -1038,7 +1043,9 @@ namespace rs
 					EnsureInputThread();
 						const Keys& k = GetKeys();
 						int hits[256] = {};   // key presses since the last frame; several actions may share one key
-						for (int vk : { k.panel, k.miniMap, k.zoomIn, k.zoomOut, k.cycle, k.coordinates, k.palette, k.biome }) if (vk > 0 && vk <= 255) hits[vk] = g_press[vk].exchange(0);
+						bool consumed[256] = {};
+						for (int vk : { k.panel, k.miniMap, k.zoomIn, k.zoomOut, k.cycle, k.coordinates, k.palette, k.biome })
+							if (vk > 0 && vk <= 255 && !consumed[vk]) { hits[vk] = g_press[vk].exchange(0); consumed[vk] = true; }
 						auto hit = [&](int vk) { return vk > 0 && vk <= 255 ? hits[vk] : 0; };
 						const bool smOpenNow = SurfaceMapOpen();
 						if (hit(k.panel) & 1) { if (smOpenNow) g_smEnabled = !g_smEnabled; else g_panelOn = !g_panelOn; }   // the panel key switches the squares on the Surface Map while it is open
@@ -1046,6 +1053,10 @@ namespace rs
 						if (hit(k.biome) & 1) SetBiomeOverlay(!BiomeOverlayEnabled());
 						if (smOpenNow && (hit(k.coordinates) & 1)) { g_mapCoordinates = !g_mapCoordinates; SetCoordinateDisplayEnabled(g_mapCoordinates); }
 						if (hit(k.palette) & 1) SetUseGameResourceColors(!UseGameResourceColors());
+					if (VerboseLogsEnabled()) {
+						__try { UpdateMenus(); } // Observe scanner close/open even when every view is hidden.
+						__except (EXCEPTION_EXECUTE_HANDLER) { g_failed = true; SetViewsActive(false, false); Log("overlay: exception while observing menus, disabled"); return oPresent(sc, sync, flags); }
+					}
 					const bool needRender = g_panelOn || g_miniVisible || (g_smEnabled && smOpenNow);
 					if (!needRender || (!g_smEnabled && smOpenNow)) {
 						// nothing to show (also: Surface Map open with its overlay toggled off): no drawing, no scanning, no depth readback
