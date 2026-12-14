@@ -8,7 +8,7 @@ Copy Data into the Starfield folder (or install with a mod manager), then launch
 Installed plugin: Data\SFSE\Plugins\OutpostResourceMap.dll
 
 DEFAULT KEYS
-F1          Outpost panel; on the Surface Map, toggle resource squares
+F1          Outpost panel; on the Surface Map, hold to toggle resource squares
 F2          Mini map
 F3          Biome tint on both maps
 F4          Estimated latitude/longitude on the Surface Map (XYZ stays visible)
@@ -21,6 +21,13 @@ Active files are in Documents\My Games\Starfield\SFSE\OutpostResourceMap.
 controls.ini contains key bindings; settings.ini contains behavior and remembered visibility.
 Restart after editing. Examples/settings.ini and Examples/controls.ini list reference defaults.
 Missing files are created; existing settings are honored. Toggled options and listed settings persist.
+CONTROLLER (Xbox-style pads through XInput; other pads need Steam Input or DS4Windows)
+Scanner open:  LT Outpost Resources panel, RT mini map, D-pad up/down mini map zoom, R3 cycle the resource shown
+Surface Map:   LB tap = cycle the resource, LB hold = resource squares on/off
+The triggers also fire your weapons, so they only act while the scanner is open.
+The scanner and the Surface Map list these keys in the game's own button bars, and the Surface Map has a game-style RESOURCES button
+on its info panel (hold it with the mouse or LB) that switches the resource squares.
+
 
 Default settings:
 panel=0

@@ -45,12 +45,18 @@ The first time the game runs the mod creates its settings in [i]Documents\My Gam
 
 [b]Default keys[/b]
 [list]
-[*][b]F1[/b] - Outpost Resources panel on/off (while the Surface Map is open: the resource squares on the map on/off)
+[*][b]F1[/b] - Outpost Resources panel on/off (while the Surface Map is open: hold it to switch the resource squares on the map on/off)
 [*][b]F2[/b] - Mini map on/off
 [*][b]Numpad - / +[/b] - mini map zoom out / in
 [*][b]Numpad .[/b] - show one resource at a time (press again to cycle)
 [/list]
-To change a key, edit [i]Documents\My Games\Starfield\SFSE\OutpostResourceMap\controls.ini[/i] and restart the game. The file lists the names you can use (F1-F24, letters, digits, Num0-Num9, Num+ Num- Num* Num/ Num., Insert, PageUp and more); leave a key empty to switch that action off.
+[b]Controller[/b] (Xbox-style pads; other pads need Steam Input or DS4Windows)
+[list]
+[*]Scanner open: [b]LT[/b] Outpost Resources panel, [b]RT[/b] mini map, [b]D-pad up/down[/b] mini map zoom, [b]R3[/b] cycle the resource shown
+[*]Surface Map: [b]LB tap[/b] cycles the resource, [b]LB hold[/b] switches the resource squares
+[/list]
+The triggers also fire your weapons, so they only act while the scanner is open. The scanner and the Surface Map list the keys in the game's own button bars, and the Surface Map has a game-style RESOURCES button on its info panel (hold it with the mouse or LB) that switches the resource squares.
+To change a key, edit [i]Documents\My Games\Starfield\SFSE\OutpostResourceMap\controls.ini[/i] and restart the game. The file lists the names you can use (F1-F24, letters, digits, Num0-Num9, Num+ Num- Num* Num/ Num., Insert, PageUp and more); leave a key empty to switch that action off. Controller buttons are the pad_* lines of the same file.
 
 [size=4][b]Requirements[/b][/size]
 [list]
@@ -99,7 +105,7 @@ Thanks for trying Outpost Resource Map. Quick start: install SFSE and the Addres
 
 ## Version and file info
 - Main file name: Outpost Resource Map
-- Version: 1.0.0 (the release workflow fills this in automatically from `src/main.cpp`, see below)
-- Upload: `dist\OutpostResourceMap-1.0.0.zip` (use "Main file")
-- Description of the file: "1.0.0: Surface Map overlay, Outpost Resources panel, mini map and configurable keys. Requires SFSE and Address Library for SFSE Plugins."
+- Version: 1.1.0 (the release workflow fills this in automatically from `src/main.cpp`, see below)
+- Upload: `dist\OutpostResourceMap-1.1.0.zip` (use "Main file")
+- Description of the file: "1.1.0: Controller support, a Resources button on the Surface Map, hint buttons on the scanner and Surface Map. Requires SFSE and Address Library for SFSE Plugins."
 - The GitHub release workflow can upload new versions of this file for you (`.github/workflows/nexus-upload.yml`); it needs the repository secret `NEXUSMODS_API_KEY` and the repository variable `NEXUS_FILE_ID`.

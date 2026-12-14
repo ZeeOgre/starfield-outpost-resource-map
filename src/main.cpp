@@ -44,7 +44,7 @@ extern "C" __declspec(dllexport) constinit PluginVersionData SFSEPlugin_Version 
 
 extern "C" __declspec(dllexport) bool SFSEPlugin_Load(const void* sfse)
 {
-	rs::Log("---- Outpost Resource Map 1.0.0 loading (exe base %p)", (void*)GetModuleHandleW(nullptr));
+	rs::Log("---- Outpost Resource Map 1.1.0 loading (exe base %p)", (void*)GetModuleHandleW(nullptr));
 	return rs::CoreStart(sfse, true, nullptr);
 }
 
