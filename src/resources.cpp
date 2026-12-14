@@ -19,6 +19,8 @@
 #include <cstring>
 #include <atomic>
 #include <map>
+#include <array>
+#include <deque>
 #include <mutex>
 #include <memory>
 #include <unordered_map>
@@ -432,8 +434,32 @@ namespace rs
 
 		struct BiomeEntry { std::string name, editor; unsigned color = 0, rgb = 0; };
 		std::unordered_map<std::uint32_t, BiomeEntry> g_biomes;
-		std::unordered_map<std::int64_t, std::uint32_t> g_biomeCells;
-		std::unordered_map<std::int64_t, DWORD> g_biomeRetry;
+		// Tagged 100 m cells wrap every 25.6 km. Even the widest view (12 km)
+		// fits without collisions. Protect its cells from distant background scans.
+		struct BiomeCell { int x{}, y{}; std::uint32_t id{}; };
+		std::array<BiomeCell, 256 * 256> g_biomeCells{};
+		size_t g_biomeCount = 0;
+		int g_viewGX = 0, g_viewGY = 0;
+		BiomeCell& BiomeSlot(int x, int y) { return g_biomeCells[(x & 255) + 256 * (y & 255)]; }
+
+		std::unordered_set<std::int64_t> g_biomeRetry;
+		std::deque<std::pair<std::int64_t, DWORD>> g_retryOrder;
+		void ExpireBiomeRetries(DWORD now)
+		{
+			// Bound time under g_mapLock even after a long pause.
+			for (int i = 0; i < 128 && !g_retryOrder.empty() && now - g_retryOrder.front().second >= 5000; ++i) {
+				g_biomeRetry.erase(g_retryOrder.front().first);
+				g_retryOrder.pop_front();
+			}
+		}
+
+		void ClearBiomeGrid()
+		{
+			g_biomeCells.fill({});
+			g_biomeCount = 0;
+			g_biomeRetry.clear();
+			g_retryOrder.clear();
+		}
 		std::string g_playerBiome;
 		bool g_biomeReady = false;
 		DWORD g_biomeCheck = 0, g_biomeReport = 0;
@@ -538,7 +564,7 @@ namespace rs
 			}
 			g_biomeReady = ready;
 			if (!g_biomeReport || now - g_biomeReport >= 5000) {
-				RS_VERBOSE_LOG("biome cache: generation=%d validated=%d cells=%zu records=%zu newQueries=%u hits=%u unavailable=%u; cached membership retained across map views", MapGeneration(), ready, g_biomeCells.size(), g_biomes.size(), g_biomeQueries, g_biomeHits, g_biomeFailures);
+				RS_VERBOSE_LOG("biome cache: generation=%d validated=%d cells=%zu records=%zu newQueries=%u hits=%u unavailable=%u; cached membership retained across map views", MapGeneration(), ready, g_biomeCount, g_biomes.size(), g_biomeQueries, g_biomeHits, g_biomeFailures);
 				g_biomeReport = now; g_biomeQueries = g_biomeHits = g_biomeFailures = 0;
 			}
 		}
@@ -547,18 +573,29 @@ namespace rs
 		{
 			if (!g_biomeReady) return;
 			const int gx = BiomeGrid(x), gy = BiomeGrid(y);
+			auto& slot = BiomeSlot(gx, gy);
+			if (slot.id && slot.x == gx && slot.y == gy) { if (VerboseLogsEnabled()) ++g_biomeHits; return; }
+			if (slot.id && std::abs(slot.x - g_viewGX) <= 62 && std::abs(slot.y - g_viewGY) <= 62) return;
 			const auto key = Layer::CK(gx, gy);
-			if (g_biomeCells.count(key)) { if (VerboseLogsEnabled()) ++g_biomeHits; return; }
-			const DWORD now = GetTickCount();
-			auto retry = g_biomeRetry.find(key);
-			if (retry != g_biomeRetry.end() && now - retry->second < 5000) return;
+			if (g_biomeRetry.contains(key)) return;
 			std::uintptr_t world = 0;
 			const auto id = Rd(g_globalG, world) ? BiomeAtGrid(world, gx, gy) : 0;
 			if (VerboseLogsEnabled()) ++g_biomeQueries;
-			if (!CacheBiome(id)) { g_biomeRetry[key] = now; if (VerboseLogsEnabled()) ++g_biomeFailures; return; }
-			g_biomeRetry.erase(key); g_biomeCells.emplace(key, id); ++g_mapRev;
+			if (!CacheBiome(id)) {
+				if (g_retryOrder.size() >= 16384) {
+					g_biomeRetry.erase(g_retryOrder.front().first);
+					g_retryOrder.pop_front();
+				}
+				g_biomeRetry.insert(key);
+				g_retryOrder.emplace_back(key, GetTickCount());
+				if (VerboseLogsEnabled()) ++g_biomeFailures;
+				return;
+			}
+			if (!slot.id) ++g_biomeCount;
+			slot = { gx, gy, id };
+			++g_mapRev;
 			// Bounded detail; aggregate counters above cover the full scan without per-sample log spam.
-			if (g_biomeCells.size() <= 16) RS_VERBOSE_LOG("biome sample: xy=(%.3f,%.3f) grid=(%d,%d) biome=%08X generation=%d", x, y, gx, gy, id, MapGeneration());
+			if (g_biomeCount <= 16) RS_VERBOSE_LOG("biome sample: xy=(%.3f,%.3f) grid=(%d,%d) biome=%08X generation=%d", x, y, gx, gy, id, MapGeneration());
 		}
 
 		void FillEntry(RegEntry& e, size_t index)
@@ -583,7 +620,7 @@ namespace rs
 			InitLayers();
 			g_mapPlanet = planet;
 			++g_mapGen;
-			g_biomes.clear(); g_biomeCells.clear(); g_biomeRetry.clear(); g_playerBiome.clear(); g_biomeReady = false; g_biomeCheck = g_biomeReport = 0;
+			g_biomes.clear(); ClearBiomeGrid(); g_playerBiome.clear(); g_biomeReady = false; g_biomeCheck = g_biomeReport = 0;
 			g_reg.clear(); g_regByForm.clear(); g_regByPtr.clear(); g_fine.Clear(); g_coarse.Clear(); g_filter = -1;
 			Log("map: new planet %d, scanning from scratch", planet);
 		}
@@ -722,6 +759,7 @@ namespace rs
 					// after a loading screen the game may have re-centred its coordinates on the new spot (even on the same planet), so what was scanned before no longer applies
 					if (g_worldGone.exchange(false)) g_mapPlanet = 0;
 					if (g_mapPlanet != g_ctx.planetId) LoadGrid(g_ctx.planetId);
+					ExpireBiomeRetries(GetTickCount());
 					CheckBiomePath(px, py);
 					LARGE_INTEGER fq, now;
 					QueryPerformanceFrequency(&fq);
@@ -1242,13 +1280,14 @@ namespace rs
 		static DWORD lastFrame = 0, lastPoll = 0;
 		static int generation = -1;
 		static std::uintptr_t previousState = 0;
-		static std::unordered_map<std::uint64_t, std::uint64_t> seen;
+		struct MarkerStamp { std::uint64_t hash{}; std::uint32_t handle{}; bool valid{}; };
+		static std::array<MarkerStamp, 64> seen{};
 		const DWORD now = GetTickCount();
 		const bool reopened = !lastFrame || now - lastFrame > 500 || previousState != reinterpret_cast<std::uintptr_t>(state);
 		lastFrame = now; previousState = reinterpret_cast<std::uintptr_t>(state);
 		if (!reopened && lastPoll && now - lastPoll < 1000) return;
 		lastPoll = now;
-		if (generation != MapGeneration()) { generation = MapGeneration(); seen.clear(); }
+		if (generation != MapGeneration()) { generation = MapGeneration(); seen.fill({}); }
 		const auto self = reinterpret_cast<std::uintptr_t>(state);
 		std::uintptr_t vt = 0, begin = 0, end = 0, capacity = 0;
 		if (!self || !Rd(self, vt) || vt != addr::Resolve(addr::SurfaceMapVtable)
@@ -1258,7 +1297,9 @@ namespace rs
 			RS_VERBOSE_LOG("POI marker snapshot: state=%p rejected owner/vector layout generation=%d", state, generation); return;
 		}
 		const size_t count = (end - begin) / 0x80;
-		RS_VERBOSE_LOG("POI marker snapshot: reopened=%d state=%p records=%zu inspected=%zu generation=%d source=SurfaceMapState+8B8; markers contain local XYZ, no verified angular fields", reopened, state, count, std::min<size_t>(count, 64), generation);
+		const auto inspected = std::min(count, seen.size());
+		std::fill(seen.begin() + inspected, seen.end(), MarkerStamp{});
+		RS_VERBOSE_LOG("POI marker snapshot: reopened=%d state=%p records=%zu inspected=%zu generation=%d source=SurfaceMapState+8B8; markers contain local XYZ, no verified angular fields", reopened, state, count, inspected, generation);
 		const auto player = GetPlayer();
 		const bool playerIdentity = player && GuardedFormLookup(0x14) == player;
 		static int previousPlayerIdentity = -1;
@@ -1267,9 +1308,9 @@ namespace rs
 			previousPlayerIdentity = int(playerIdentity);
 		}
 		LogReferenceAngleSample("player", player, 0);
-		for (size_t i = 0; i < std::min<size_t>(count, 64); ++i) {
+		for (size_t i = 0; i < inspected; ++i) {
 			struct MarkerBytes { unsigned char data[0x80]; } snapshot{};
-			if (!Rd(begin + i * 0x80, snapshot)) continue;
+			if (!Rd(begin + i * 0x80, snapshot)) { seen[i] = {}; continue; }
 			const auto& raw = snapshot.data;
 			float xyz[3]; std::uint32_t handle = 0;
 			std::uintptr_t text[3]{}, idsBegin = 0, idsEnd = 0;
@@ -1277,10 +1318,9 @@ namespace rs
 			std::memcpy(text, raw + 0x28, sizeof(text)); std::memcpy(&idsBegin, raw + 0x48, 8); std::memcpy(&idsEnd, raw + 0x50, 8);
 			std::uint64_t hash = 14695981039346656037ull;
 			for (unsigned char value : raw) { hash ^= value; hash *= 1099511628211ull; }
-			const std::uint64_t key = (std::uint64_t(handle) << 32) | i;
-			auto old = seen.find(key);
-			if (!reopened && old != seen.end() && old->second == hash) continue;
-			seen[key] = hash;
+			auto& old = seen[i];
+			if (!reopened && old.valid && old.handle == handle && old.hash == hash) continue;
+			old = { hash, handle, true };
 			RS_VERBOSE_LOG("POI marker: index=%zu handle=%08X xyz=(%.3f,%.3f,%.3f) name28='%s' name30='%s' name38='%s' kind=%u flags64-6D=%02X,%02X,%02X,%02X,%02X,%02X,%02X,%02X,%02X,%02X generation=%d", i, handle, xyz[0], xyz[1], xyz[2], PoolString(text[0]).c_str(), PoolString(text[1]).c_str(), PoolString(text[2]).c_str(), unsigned(raw[0x60]) | (unsigned(raw[0x61]) << 8), raw[0x64], raw[0x65], raw[0x66], raw[0x67], raw[0x68], raw[0x69], raw[0x6A], raw[0x6B], raw[0x6C], raw[0x6D], generation);
 			LogMarkerHandleReference(handle, xyz);
 			if (!verbose) { // functional calibration is a bounded one-time pass, not ongoing probe logging
@@ -1353,7 +1393,7 @@ namespace rs
 	{
 		std::lock_guard lk(g_mapLock);
 		g_fine.Clear(); g_coarse.Clear();
-		g_biomes.clear(); g_biomeCells.clear(); g_biomeRetry.clear(); g_playerBiome.clear(); g_biomeReady = false; g_biomeCheck = g_biomeReport = 0;
+		g_biomes.clear(); ClearBiomeGrid(); g_playerBiome.clear(); g_biomeReady = false; g_biomeCheck = g_biomeReport = 0;
 			g_reg.clear(); g_regByForm.clear(); g_regByPtr.clear();
 		g_mapPlanet = 0;
 	}
@@ -1391,7 +1431,9 @@ namespace rs
 		static DWORD lt = 0;
 		static std::vector<AreaEntry> lout;
 		const DWORD tnow = GetTickCount();
-		if (tnow - lt < 250 && std::fabs(cx - lcx) < 0.5f && std::fabs(cy - lcy) < 0.5f && std::fabs(radius - lr) < 0.5f) { out = lout; known = lknown; return; }
+		static bool lastGameColors = false;
+		static int lastGeneration = -1;
+		if (lastGeneration == MapGeneration() && lastGameColors == UseGameResourceColors() && tnow - lt < 250 && std::fabs(cx - lcx) < 0.5f && std::fabs(cy - lcy) < 0.5f && std::fabs(radius - lr) < 0.5f) { out = lout; known = lknown; return; }
 		out.clear();
 		known = 0.f;
 		std::lock_guard lk(g_mapLock);
@@ -1421,6 +1463,7 @@ namespace rs
 			out.push_back(e);
 		}
 		std::sort(out.begin(), out.end(), [](const AreaEntry& a, const AreaEntry& b) { return a.rank != b.rank ? a.rank > b.rank : a.coverage > b.coverage; });
+		lastGeneration = MapGeneration(); lastGameColors = UseGameResourceColors();
 		lcx = cx; lcy = cy; lr = radius; lknown = known; lt = tnow; lout = out;
 	}
 
@@ -1432,7 +1475,12 @@ namespace rs
 		++g_mapRev;   // the drawn squares are rebuilt only when the revision changes: without this a new filter showed after the next depth refresh (up to a second later)
 	}
 
-	long long MapRevision() { return g_mapRev.load(std::memory_order_relaxed); }
+	long long MapRevision()
+	{
+		// Apply F5 before the Surface Map decides whether to reuse its geometry.
+		if (g_paletteDirty.load()) { std::lock_guard lk(g_mapLock); ApplyPaletteChange(); }
+		return g_mapRev.load(std::memory_order_relaxed);
+	}
 
 	void GetMapView(MapView& out, float half, float panX, float panY, float mapPx, const float* clip, bool wantCells, bool coarseOnly)
 	{
@@ -1451,6 +1499,9 @@ namespace rs
 		out.scanning = g_coarse.idx < g_coarse.offsets.size() || g_fine.idx < g_fine.offsets.size();
 		if (g_filter >= 0 && g_filter < static_cast<int>(g_reg.size())) out.filterName = g_reg[g_filter].name;
 		const float mx = px + panX, my = py + panY;       // map centre in world metres
+		if (!std::isfinite(mx) || !std::isfinite(my) || std::fabs(mx) > 1e7f || std::fabs(my) > 1e7f) { out.valid = false; return; }
+		g_viewGX = BiomeGrid(mx);
+		g_viewGY = BiomeGrid(my);
 		const float ppm = mapPx / (2.f * half);
 
 		auto colorFor = [&](std::uint64_t m) -> unsigned {
@@ -1509,11 +1560,11 @@ namespace rs
 			// Probe visible grid keys, not every accumulated membership entry on each frame.
 			if (minX <= maxX && minY <= maxY) for (int gx = BiomeGrid(minX) - 1; gx <= BiomeGrid(maxX); ++gx) {
 				for (int gy = BiomeGrid(minY) - 1; gy <= BiomeGrid(maxY); ++gy) {
-					const auto cell = g_biomeCells.find(Layer::CK(gx, gy));
-					if (cell == g_biomeCells.end()) continue;
+					const auto& cell = BiomeSlot(gx, gy);
+					if (!cell.id || cell.x != gx || cell.y != gy) continue;
 					const float wx = gx * 100.f, wy = gy * 100.f;
 					if (wx + 100.f < minX || wy + 100.f < minY) continue;
-					const auto entry = g_biomes.find(cell->second);
+					const auto entry = g_biomes.find(cell.id);
 					if (entry != g_biomes.end()) out.biomeCells.push_back({ wx - mx, wy - my, 100.f, entry->second.color });
 				}
 			}
@@ -1527,7 +1578,9 @@ namespace rs
 		const DWORD now = GetTickCount();
 		const long long cnt = g_mapRev;   // changes whenever any cell changes, including a resource being removed
 		const bool legendMoved = (px - lastLx) * (px - lastLx) + (py - lastLy) * (py - lastLy) > 25.f;
-		if (cachedLegend.size() != g_reg.size() || (now - lastLegend > 2000 && (cnt != lastCount || legendMoved))) {
+		static int legendGeneration = -1;
+		if (legendGeneration != MapGeneration() || cachedLegend.size() != g_reg.size() || (now - lastLegend > 2000 && (cnt != lastCount || legendMoved))) {
+			legendGeneration = MapGeneration();
 			lastLegend = now; lastCount = cnt; lastLx = px; lastLy = py;
 			cachedLegend.assign(g_reg.size(), MapLegendEntry{});
 			float nd2[64], ndx[64], ndy[64];
@@ -1557,6 +1610,8 @@ namespace rs
 			for (size_t r = 0; r < g_reg.size(); ++r) if (nd2[r] < 3.0e38f) { cachedLegend[r].nearest = std::sqrt(nd2[r]); cachedLegend[r].bearing = std::atan2(ndx[r], ndy[r]) * 57.29578f; }
 		}
 		out.legend = cachedLegend;
+		// Swatches follow F5 immediately, independent of the nearest-cell timer.
+		for (size_t i = 0; i < out.legend.size(); ++i) out.legend[i].color = g_reg[i].color;
 	}
 
 	void Update(Snapshot& out)

@@ -51,8 +51,12 @@ namespace rs
 		}
 		HandOff h;
 		ResourcesStop();        // the next core rebuilds the map from the game
-		DepthStop(&h);          // joins the worker, waits for the GPU, hands the depth textures over
-		OverlayStop();          // joins the input thread, tears down ImGui and the D3D objects
+		const bool drained = OverlayStop(); // confirms the direct queue before any depth resources are released
+		DepthStop(drained ? &h : nullptr);
+		if (!drained) {
+			Log("hot reload: GPU completion unconfirmed, retaining this module and its resources");
+			return false;
+		}
 		MH_Uninitialize();
 		if (out) *out = h;
 		Log("hot reload: core stopped cleanly");

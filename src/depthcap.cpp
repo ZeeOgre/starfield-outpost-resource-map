@@ -738,15 +738,8 @@ namespace rs
 	{
 		g_workerStop = true;
 		if (g_worker) { if (g_worker->joinable()) g_worker->join(); delete g_worker; g_worker = nullptr; }
-		if (g_pending && g_fence) {   // a GPU copy into the readback buffer may still be running on the game's queue
-			if (g_fence->GetCompletedValue() < g_fenceVal) {
-				if (HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr)) {
-					if (SUCCEEDED(g_fence->SetEventOnCompletion(g_fenceVal, ev))) WaitForSingleObject(ev, 2000);
-					CloseHandle(ev);
-				}
-			}
-			g_pending = false;
-		}
+		if (!out) return; // queue drain failed, leave all GPU references in the resident module
+		g_pending = false;
 		if (g_pendingRes) { g_pendingRes->Release(); g_pendingRes = nullptr; }
 		if (g_rb) { g_rb->Release(); g_rb = nullptr; }
 		if (g_cl) { g_cl->Release(); g_cl = nullptr; }

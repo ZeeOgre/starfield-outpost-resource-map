@@ -10,5 +10,6 @@ namespace rs
 	bool OverlayMapPromptOpen();
 
 	// Hot reload: stops the input thread and tears down ImGui and every D3D object (hooks must already be removed and quiet).
-	void OverlayStop();
+	// False retains all GPU resources when the shared direct queue cannot be drained.
+	bool OverlayStop();
 }

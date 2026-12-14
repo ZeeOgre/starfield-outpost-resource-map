@@ -18,6 +18,7 @@
 #include <wrl/client.h>
 #include <dxgi1_4.h>
 #include <atomic>
+#include <array>
 #include <fstream>
 #include <iomanip>
 #include <limits>
@@ -86,30 +87,52 @@ namespace rs
 		}
 
 		struct SmQuad { ImVec2 p[4]; ImU32 col; };
-		std::mutex terrainMutex;
-		std::vector<SmQuad> terrainQuads;
-		Microsoft::WRL::ComPtr<ID3D12RootSignature> terrainRoot;
-		Microsoft::WRL::ComPtr<ID3D12PipelineState> terrainPipeline;
-		std::atomic<bool> terrainDrawn{ false };
-		int terrainGeneration = -1;
+		static_assert(sizeof(SmQuad) == 36); // StructuredBuffer stride, including packed ImGui RGBA
+		using Microsoft::WRL::ComPtr;
+		ComPtr<ID3D12RootSignature> terrainRoot;
+		ComPtr<ID3D12PipelineState> terrainPipeline;
+		std::atomic<bool> terrainFailed{ false }, terrainDrawn{ false };
 
-		bool BuildTerrainPipeline(ID3D12GraphicsCommandList* list)
+		// Present publishes an immutable upload. A recorded list may not have reached
+		// ExecuteCommandLists yet, so a Present fence alone cannot retire that upload.
+		struct TerrainBatch {
+			ComPtr<ID3D12Resource> upload;
+			ComPtr<ID3D12Fence> fence;
+			ComPtr<ID3D12CommandQueue> queue;
+			UINT64 value = 0;
+			UINT count = 0;
+			int generation = -1;
+			bool busy = false;
+			ID3D12CommandList* recording = nullptr; // identity only, never dereferenced
+		};
+		std::array<TerrainBatch, 6> terrainPool;
+		std::mutex terrainMutex;
+		TerrainBatch* terrainCurrent = nullptr;
+		std::atomic<bool> terrainPublished{ false };
+		bool terrainWanted = false; // Present thread only
+		std::atomic<unsigned> terrainPending{ 0 };
+
+		bool BuildTerrainPipeline(ID3D12Device* device)
 		{
-			using Microsoft::WRL::ComPtr;
-			ComPtr<ID3D12Device> device;
-			if (FAILED(list->GetDevice(IID_PPV_ARGS(&device)))) return false;
-			D3D12_ROOT_PARAMETER param{};
-			param.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-			param.Constants.Num32BitValues = 9;
-			D3D12_ROOT_SIGNATURE_DESC root{ 1, &param };
+			D3D12_ROOT_PARAMETER params[2]{};
+			params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+			params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_VERTEX;
+			params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+			params[1].Constants.Num32BitValues = 2;
+			params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_VERTEX;
+			D3D12_ROOT_SIGNATURE_DESC root{ 2, params };
 			ComPtr<ID3DBlob> serialized, vs, ps;
 			constexpr char shader[] = R"(
-				cbuffer Quad : register(b0) { float4 xy01; float4 xy23; uint rgba; }
+				struct Quad { float2 p[4]; uint rgba; };
+				StructuredBuffer<Quad> quads : register(t0);
+				cbuffer Projection : register(b0) { float2 pixelScale; }
 				struct Vertex { float4 pos : SV_Position; float4 color : COLOR; };
-				Vertex VS(uint id : SV_VertexID) {
+				Vertex VS(uint id : SV_VertexID, uint instance : SV_InstanceID) {
 					Vertex v;
-					float2 p[4] = { xy01.xy, xy01.zw, xy23.zw, xy23.xy };
-					v.pos = float4(p[id], 0, 1);
+					Quad q = quads[instance];
+					uint rgba = q.rgba;
+					float2 p = q.p[id < 2 ? id : 5 - id];
+					v.pos = float4(p * pixelScale + float2(-1, 1), 0, 1);
 					v.color = float4(rgba & 255, (rgba >> 8) & 255, (rgba >> 16) & 255, rgba >> 24) / 255.0;
 					return v;
 				}
@@ -144,11 +167,111 @@ namespace rs
 			return SUCCEEDED(device->CreateGraphicsPipelineState(&p, IID_PPV_ARGS(&terrainPipeline)));
 		}
 
-		// Temporary visual probe of the output immediately before the native UI draw.
+		void InvalidateTerrain()
+		{
+			std::lock_guard guard(terrainMutex);
+			terrainCurrent = nullptr;
+			terrainPublished = false;
+			terrainDrawn = false;
+		}
+
+		// Present is the only writer. Unpublish before choosing a slot. The native
+		// recorder reserves it under the same lock, then records without the lock.
+		bool PublishTerrain(ID3D12Device* device, const std::vector<SmQuad>& quads, int generation)
+		{
+			TerrainBatch* batch = nullptr;
+			{
+				std::lock_guard guard(terrainMutex);
+				terrainCurrent = nullptr;
+				for (auto& slot : terrainPool) {
+					if (slot.busy) continue;
+					if (slot.value) {
+						const auto done = slot.fence->GetCompletedValue();
+						if (done == UINT64_MAX || done < slot.value) continue;
+					}
+					batch = &slot;
+					break;
+				}
+			}
+			if (!batch) {
+				terrainPublished = false;
+				return true; // pool busy, use Present and retry on the next frame
+			}
+			if (!terrainPipeline && !BuildTerrainPipeline(device)) return false;
+			if (!batch->fence && FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&batch->fence)))) return false;
+			const size_t bytes = quads.size() * sizeof(SmQuad);
+			if (!batch->upload || batch->upload->GetDesc().Width < bytes) {
+				D3D12_HEAP_PROPERTIES heap{};
+				heap.Type = D3D12_HEAP_TYPE_UPLOAD;
+				heap.CreationNodeMask = heap.VisibleNodeMask = 1;
+				D3D12_RESOURCE_DESC desc{};
+				desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+				desc.Width = (bytes + 65535) & ~UINT64(65535);
+				desc.Height = desc.DepthOrArraySize = desc.MipLevels = desc.SampleDesc.Count = 1;
+				desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+				batch->upload.Reset();
+				if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+					D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&batch->upload)))) return false;
+			}
+			void* mapped = nullptr;
+			const D3D12_RANGE read{ 0, 0 };
+			if (FAILED(batch->upload->Map(0, &read, &mapped))) return false;
+			std::memcpy(mapped, quads.data(), bytes);
+			batch->upload->Unmap(0, nullptr);
+			batch->count = static_cast<UINT>(quads.size());
+			batch->generation = generation;
+			std::lock_guard guard(terrainMutex);
+			terrainCurrent = batch;
+			terrainPublished = true;
+			return true;
+		}
+
+		TerrainBatch* ReserveTerrain(ID3D12CommandList* list)
+		{
+			std::lock_guard guard(terrainMutex);
+			auto* batch = terrainCurrent;
+			if (!batch || batch->generation != MapGeneration() || batch->busy) return nullptr;
+			batch->busy = true;
+			batch->recording = list;
+			++terrainPending;
+			return batch;
+		}
+
+		// Match before forwarding. A game thread can reset/reuse the list as soon
+		// as ExecuteCommandLists returns. Keep the upload reserved through Signal.
+		using TerrainSubmissions = std::array<TerrainBatch*, terrainPool.size()>;
+		void MatchTerrainLists(TerrainSubmissions& submitted, UINT count, ID3D12CommandList* const* lists)
+		{
+			std::lock_guard guard(terrainMutex);
+			size_t i = 0;
+			for (auto& slot : terrainPool) {
+				if (!slot.recording || std::find(lists, lists + count, slot.recording) == lists + count) continue;
+				submitted[i++] = &slot;
+				slot.recording = nullptr;
+				--terrainPending;
+			}
+		}
+
+		void TerrainSubmitted(ID3D12CommandQueue* queue, const TerrainSubmissions& submitted)
+		{
+			for (auto* batch : submitted) {
+				if (!batch) break;
+				// Consecutive reads of immutable data are ordered on one queue.
+				// A different queue cannot supersede an unfinished fence.
+				if ((batch->queue && batch->queue.Get() != queue && batch->fence->GetCompletedValue() != batch->value)
+					|| FAILED(queue->Signal(batch->fence.Get(), ++batch->value))) {
+					if (!terrainFailed.exchange(true)) Log("surface composite: unconfirmed terrain submission, retaining GPU resources");
+					continue; // busy remains set, preventing reuse and unload
+				}
+				if (batch->queue.Get() != queue) batch->queue = queue;
+				std::lock_guard guard(terrainMutex);
+				batch->busy = false;
+			}
+		}
+
 		void DrawCompositeTerrain(void* graph, void* pass)
 		{
-			static std::atomic<bool> failed{ false };
-			if (failed.load()) return;
+			if (terrainFailed.load()) return;
 			__try {
 				auto* args = static_cast<void**>(pass);
 				auto* desc = static_cast<unsigned char*>(args[0]);
@@ -168,8 +291,8 @@ namespace rs
 				if (!data) return;
 				auto* list = *reinterpret_cast<ID3D12GraphicsCommandList* const*>(data + 0x60);
 				if (!list || list->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) return;
-				if (terrainGeneration != MapGeneration() || terrainQuads.empty()) return;
-				if (!terrainPipeline && !BuildTerrainPipeline(list)) { failed.store(true); Log("surface composite: terrain pipeline unavailable"); return; }
+				const auto* batch = ReserveTerrain(list);
+				if (!batch) return;
 				const D3D12_VIEWPORT viewport{ 0.f, 0.f, float(w), float(h), 0.f, 1.f };
 				const D3D12_RECT scissor{ 0, 0, LONG(w), LONG(h) };
 				list->OMSetRenderTargets(1, rtv, FALSE, nullptr);
@@ -178,15 +301,15 @@ namespace rs
 				list->SetGraphicsRootSignature(terrainRoot.Get());
 				list->SetPipelineState(terrainPipeline.Get());
 				list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
-				for (const auto& q : terrainQuads) {
-					auto ndc = [&](int i) { return ImVec2(2.f * q.p[i].x / w - 1.f, 1.f - 2.f * q.p[i].y / h); };
-					const struct { ImVec2 p[4]; ImU32 color; } constants{ { ndc(0), ndc(1), ndc(2), ndc(3) }, q.col };
-					list->SetGraphicsRoot32BitConstants(0, 9, &constants, 0);
-					list->DrawInstanced(4, 1, 0, 0);
-				}
-				if (!terrainDrawn.exchange(true)) Log("surface composite: recorded pre-UI terrain (%zu quads)", terrainQuads.size());
+				list->SetGraphicsRootShaderResourceView(0, batch->upload->GetGPUVirtualAddress());
+				const float scale[] = { 2.f / w, -2.f / h };
+				list->SetGraphicsRoot32BitConstants(1, 2, scale, 0);
+				list->DrawInstanced(4, batch->count, 0, 0);
+				terrainDrawn = true;
+				static std::atomic<bool> logged{ false };
+				if (!logged.exchange(true)) Log("surface composite: recorded pre-UI terrain (%u quads, 1 draw)", batch->count);
 			} __except (EXCEPTION_EXECUTE_HANDLER) {
-				failed.store(true);
+				terrainFailed = true;
 				terrainDrawn = false;
 				Log("surface composite: terrain draw disabled after a fault");
 			}
@@ -197,7 +320,6 @@ namespace rs
 			InFlight inflight;
 			if (!g_stopping && VerboseLogsEnabled() && OverlaySurfaceOn() && SurfaceMapOpen()) {
 				TraceComposite(pass);
-				std::lock_guard guard(terrainMutex);
 				DrawCompositeTerrain(graph, pass);
 			}
 			originalComposite(renderer, graph, pass);
@@ -207,7 +329,8 @@ namespace rs
 		ExecFn    oExec = nullptr;
 		ResizeFn  oResize = nullptr;
 
-		ID3D12CommandQueue* g_queue = nullptr;
+		// Capture once, so hot reload drains the same direct queue that submitted depth copies.
+		std::atomic<ID3D12CommandQueue*> g_queue{ nullptr };
 
 		struct Frame
 		{
@@ -408,14 +531,22 @@ namespace rs
 			if (g_dev) { g_dev->Release(); g_dev = nullptr; }
 		}
 
-		void WaitIdle()
+		bool WaitFence(ID3D12Fence* fence, UINT64 value)
 		{
-			if (!g_fence || !g_queue) return;
-			const UINT64 v = ++g_fenceCounter;
-			if (SUCCEEDED(g_queue->Signal(g_fence, v)) && g_fence->GetCompletedValue() < v) {
-				g_fence->SetEventOnCompletion(v, g_fenceEvent);
-				WaitForSingleObject(g_fenceEvent, 2000);
+			auto done = fence->GetCompletedValue();
+			if (done < value) {
+				if (FAILED(fence->SetEventOnCompletion(value, g_fenceEvent))) return false;
+				if (WaitForSingleObject(g_fenceEvent, 2000) != WAIT_OBJECT_0) return false;
+				done = fence->GetCompletedValue();
 			}
+			return done != UINT64_MAX && done >= value;
+		}
+
+		bool WaitIdle()
+		{
+			if (!g_fence || !g_fenceEvent || !g_queue) return false;
+			const UINT64 v = ++g_fenceCounter;
+			return SUCCEEDED(g_queue.load()->Signal(g_fence, v)) && WaitFence(g_fence, v);
 		}
 
 		bool CreateFrames(IDXGISwapChain3* sc, UINT count)
@@ -835,12 +966,14 @@ namespace rs
 			// The squares only change when the camera moves, the map data changes, or the terrain heights / depth capture are refreshed. While none of that
 			// happens the finished quads are drawn again as they are; that is what keeps a still Surface Map cheap.
 			static std::vector<SmQuad> s_quads;
-			static struct { bool valid = false; float tx = 0, ty = 0, dist = 0, W = 0, H = 0, proj[16] = {}; long long rev = 0; const DepthView* depth = nullptr; DWORD built = 0; } s_key;
+			static bool visibleValid = false;
+			static struct { bool valid = false; int generation = -1; float tx = 0, ty = 0, dist = 0, W = 0, H = 0, proj[16] = {}; long long rev = 0; const DepthView* depth = nullptr; DWORD built = 0; } s_key;
 
 			const std::shared_ptr<const DepthView> depth = DepthViewLatest();   // the newest depth capture: squares under the ground or behind a ridge are not drawn
+			const int mapGeneration = MapGeneration();
 			const long long rev = MapRevision();
 			const DWORD tickNow = GetTickCount();
-			const bool camSame = s_key.valid && s_key.tx == cam.tx && s_key.ty == cam.ty && s_key.dist == cam.dist && s_key.W == W && s_key.H == H
+			const bool camSame = s_key.valid && s_key.generation == mapGeneration && s_key.tx == cam.tx && s_key.ty == cam.ty && s_key.dist == cam.dist && s_key.W == W && s_key.H == H
 				&& std::memcmp(s_key.proj, cam.proj, sizeof(s_key.proj)) == 0;
 			// a new depth capture only matters while something moves; for a still map it is applied at most once a second (late-loading terrain)
 			const bool depthChanged = depth.get() != s_key.depth && tickNow - s_key.built > 1000;
@@ -957,44 +1090,52 @@ namespace rs
 				}
 				flush();
 				if (VerboseLogsEnabled()) ++completedBuilds;
+				visibleValid = false;
+				s_key.generation = mapGeneration;
 				s_key.valid = true; s_key.tx = cam.tx; s_key.ty = cam.ty; s_key.dist = cam.dist; s_key.W = W; s_key.H = H; s_key.rev = rev; s_key.depth = depth.get(); s_key.built = tickNow;
 				std::memcpy(s_key.proj, cam.proj, sizeof(s_key.proj));
 			}
-				{
-					std::lock_guard guard(terrainMutex);
-					if (W == 5120 && H == 1440 && g_fmt == DXGI_FORMAT_R8G8B8A8_UNORM && originalComposite && VerboseLogsEnabled()) {
-						terrainQuads = s_quads;
-						terrainGeneration = MapGeneration();
+				const bool recorded = terrainDrawn.exchange(false);
+				if (W == 5120 && H == 1440 && g_fmt == DXGI_FORMAT_R8G8B8A8_UNORM && originalComposite
+					&& VerboseLogsEnabled() && !terrainFailed.load() && !s_quads.empty() && mapGeneration == MapGeneration()) {
+					terrainWanted = true;
+					if ((rebuild || !terrainPublished.load()) && !PublishTerrain(g_dev, s_quads, mapGeneration)) {
+						terrainWanted = false;
+						if (!terrainFailed.exchange(true)) Log("surface composite: terrain pipeline or upload failed, using Present");
 					}
 				}
-				if (!terrainDrawn.load() || W != 5120 || H != 1440 || !VerboseLogsEnabled())
+				if (!recorded)
 				{   // the squares are plain filled quads: write their vertices straight into the draw list (AddQuadFilled would add an anti-aliasing fringe to each)
 					// A prompt over the map (fast travel...) is a centred box: leave that area free so the squares do not cover it.
 					static std::vector<SmQuad> s_visible;
-					const std::vector<SmQuad>* quads = &s_quads;
-					// The planet card is positioned within the centered UI canvas on ultrawide.
-					const float canvasWidth = std::min(W, H * (16.f / 9.f));
-					const float canvasLeft = (W - canvasWidth) * 0.5f;
-					const float cardLeft = canvasLeft + canvasWidth * 0.02f;
-					const float cardRight = canvasLeft + canvasWidth * 0.26f;
-					auto overlaps = [](const SmQuad& q, float left, float top, float right, float bottom) {
-						const auto [x0, x1] = std::minmax({q.p[0].x, q.p[1].x, q.p[2].x, q.p[3].x});
-						const auto [y0, y1] = std::minmax({q.p[0].y, q.p[1].y, q.p[2].y, q.p[3].y});
-						return x1 >= left && x0 <= right && y1 >= top && y0 <= bottom;
-					};
-					s_visible.clear();
-					for (const SmQuad& q : s_quads) {
-						if (overlaps(q, cardLeft, H * 0.04f, cardRight, H * 0.76f)) continue;
-						if (g_menuBlocksMap && overlaps(q, W * 0.29f, H * 0.27f, W * 0.71f, H * 0.62f)) continue;
-						s_visible.push_back(q);
+					static bool lastBlocked = false;
+					const bool blocked = g_menuBlocksMap.load();
+					if (!visibleValid || blocked != lastBlocked) {
+						// The planet card is positioned within the centered UI canvas on ultrawide.
+						const float canvasWidth = std::min(W, H * (16.f / 9.f));
+						const float canvasLeft = (W - canvasWidth) * 0.5f;
+						const float cardLeft = canvasLeft + canvasWidth * 0.02f;
+						const float cardRight = canvasLeft + canvasWidth * 0.26f;
+						auto overlaps = [](const SmQuad& q, float left, float top, float right, float bottom) {
+							const auto [x0, x1] = std::minmax({q.p[0].x, q.p[1].x, q.p[2].x, q.p[3].x});
+							const auto [y0, y1] = std::minmax({q.p[0].y, q.p[1].y, q.p[2].y, q.p[3].y});
+							return x1 >= left && x0 <= right && y1 >= top && y0 <= bottom;
+						};
+						s_visible.clear();
+						for (const SmQuad& q : s_quads) {
+							if (overlaps(q, cardLeft, H * 0.04f, cardRight, H * 0.76f)) continue;
+							if (blocked && overlaps(q, W * 0.29f, H * 0.27f, W * 0.71f, H * 0.62f)) continue;
+							s_visible.push_back(q);
+						}
+						lastBlocked = blocked;
+						visibleValid = true;
 					}
-					quads = &s_visible;
 					const ImVec2 uv = ImGui::GetFontTexUvWhitePixel();
-					for (size_t base = 0; base < quads->size(); base += 8000) {   // batches keep the vertex count of one reserve small
-						const size_t n = std::min<size_t>(8000, quads->size() - base);
+					for (size_t base = 0; base < s_visible.size(); base += 8000) {   // batches keep the vertex count of one reserve small
+						const size_t n = std::min<size_t>(8000, s_visible.size() - base);
 						dl->PrimReserve(static_cast<int>(n) * 6, static_cast<int>(n) * 4);
 						for (size_t k = 0; k < n; ++k) {
-							const SmQuad& q = (*quads)[base + k];
+							const SmQuad& q = s_visible[base + k];
 							const ImDrawIdx vi = static_cast<ImDrawIdx>(dl->_VtxCurrentIdx);
 							dl->PrimWriteVtx(q.p[0], uv, q.col); dl->PrimWriteVtx(q.p[1], uv, q.col); dl->PrimWriteVtx(q.p[2], uv, q.col); dl->PrimWriteVtx(q.p[3], uv, q.col);
 							dl->PrimWriteIdx(vi); dl->PrimWriteIdx(vi + 1); dl->PrimWriteIdx(vi + 2); dl->PrimWriteIdx(vi); dl->PrimWriteIdx(vi + 2); dl->PrimWriteIdx(vi + 3);
@@ -1183,15 +1324,12 @@ namespace rs
 			if (idx >= g_frames.size()) return;
 			auto& f = g_frames[idx];
 
-			if (g_fence->GetCompletedValue() < f.fenceVal) {
-				g_fence->SetEventOnCompletion(f.fenceVal, g_fenceEvent);
-				WaitForSingleObject(g_fenceEvent, 2000);
+			if (!WaitFence(g_fence, f.fenceVal)) {
+				g_failed = true;
+				Log("overlay: frame completion unconfirmed, disabled");
+				return;
 			}
 
-			{
-				std::lock_guard guard(terrainMutex);
-				terrainQuads.clear();
-			}
 			ImGui_ImplDX12_NewFrame();
 			ImGui_ImplWin32_NewFrame();
 			ImGui::NewFrame();
@@ -1215,13 +1353,17 @@ namespace rs
 			g_cl->ResourceBarrier(1, &b);
 			g_cl->Close();
 			ID3D12CommandList* lists[] = { g_cl };
-			g_queue->ExecuteCommandLists(1, lists);
+			g_queue.load()->ExecuteCommandLists(1, lists);
 			f.fenceVal = ++g_fenceCounter;
-			g_queue->Signal(g_fence, f.fenceVal);
+			if (FAILED(g_queue.load()->Signal(g_fence, f.fenceVal))) {
+				g_failed = true;
+				Log("overlay: frame signal failed, disabled");
+			}
 		}
 
 		HRESULT STDMETHODCALLTYPE HookPresentImpl(IDXGISwapChain* sc, UINT sync, UINT flags)
 		{
+			terrainWanted = false;
 			if (g_failed) SetViewsActive(false, false);   // overlay unusable: do no background work either
 			if (!g_failed && g_queue) {
 				if (!g_init) {
@@ -1230,7 +1372,14 @@ namespace rs
 				}
 				if (g_init) {
 					EnsureInputThread();
-					UpdateMenus();   // every frame (it limits itself): the pad and the game-menu buttons need to know about the scanner and prompts even when nothing is drawn
+					// Observe scanner events even when every view is hidden.
+					__try { UpdateMenus(); }
+					__except (EXCEPTION_EXECUTE_HANDLER) {
+						g_failed = true;
+						InvalidateTerrain();
+						Log("overlay: exception while polling menus, disabled");
+						return oPresent(sc, sync, flags);
+					}
 					const Keys& k = GetKeys();
 					int act[kPadActionCount];   // presses since the last frame (keyboard and, where it is allowed, controller)
 					const bool smOpenNow = SurfaceMapOpen();
@@ -1266,6 +1415,7 @@ namespace rs
 					SaveSettingsIfChanged();   // remember the open views for the next start / hot reload
 				}
 			}
+			if ((!terrainWanted || g_failed) && terrainPublished.load()) InvalidateTerrain();
 			return oPresent(sc, sync, flags);
 		}
 
@@ -1281,23 +1431,31 @@ namespace rs
 		{
 			InFlight inflight;
 			if (g_stopping) { oExec(q, n, l); return; }
-			if (!g_queue) {
-				D3D12_COMMAND_QUEUE_DESC d = q->GetDesc();
-				if (d.Type == D3D12_COMMAND_LIST_TYPE_DIRECT) { g_queue = q; Log("overlay: captured direct queue %p", (void*)q); }
+			if (!g_queue && q->GetDesc().Type == D3D12_COMMAND_LIST_TYPE_DIRECT) {
+				ID3D12CommandQueue* expected = nullptr;
+				q->AddRef();
+				if (g_queue.compare_exchange_strong(expected, q)) Log("overlay: captured direct queue %p", (void*)q);
+				else q->Release();
 			}
+			if (!terrainPending.load()) { oExec(q, n, l); return; }
+			TerrainSubmissions submitted{};
+			MatchTerrainLists(submitted, n, l);
 			oExec(q, n, l);
+			TerrainSubmitted(q, submitted);
 		}
 
 		HRESULT STDMETHODCALLTYPE HookResize(IDXGISwapChain* sc, UINT bc, UINT w, UINT h, DXGI_FORMAT fmt, UINT fl)
 		{
 			InFlight inflight;
 			if (g_stopping) return oResize(sc, bc, w, h, fmt, fl);
-			{
-				std::lock_guard guard(terrainMutex);
-				terrainQuads.clear();
-				terrainDrawn = false;
+			InvalidateTerrain();
+			if (g_init) {
+				if (!WaitIdle()) {
+					Log("overlay: resize deferred, direct queue completion unconfirmed");
+					return DXGI_ERROR_INVALID_CALL;
+				}
+				ReleaseFrames();
 			}
-			if (g_init) { WaitIdle(); ReleaseFrames(); }
 			DepthBeginResize();
 			HRESULT hr = oResize(sc, bc, w, h, fmt, fl);
 			if (g_init && SUCCEEDED(hr)) {
@@ -1308,7 +1466,8 @@ namespace rs
 					RECT client{};
 					if (g_hwnd) GetClientRect(g_hwnd, &client);
 					Log("overlay: resize probe %s; swapchain %ux%u, client %ldx%ld", ResolutionProbeLabel(d.BufferDesc.Width, d.BufferDesc.Height), d.BufferDesc.Width, d.BufferDesc.Height, client.right - client.left, client.bottom - client.top);
-					if (d.BufferCount != g_rtvHeap->GetDesc().NumDescriptors) { g_failed = true; Log("overlay: buffer count changed, disabled"); }
+					if (d.BufferDesc.Format != g_fmt) { g_failed = true; Log("overlay: output format changed, disabled"); }
+					else if (d.BufferCount != g_rtvHeap->GetDesc().NumDescriptors) { g_failed = true; Log("overlay: buffer count changed, disabled"); }
 					else if (!CreateFrames(sc3, d.BufferCount)) { g_failed = true; Log("overlay: recreate frames failed, disabled"); ReleaseFrames(); }
 					sc3->Release();
 				}
@@ -1323,22 +1482,29 @@ namespace rs
 	void OverlayToggleSurface() { g_smEnabled = !g_smEnabled.load(); }
 	bool OverlayMapPromptOpen() { return g_menuBlocksMap.load(); }
 
-	void OverlayStop()
+	bool OverlayStop()
 	{
 		g_inputStop = true;
 		if (g_inputThread) { if (g_inputThread->joinable()) g_inputThread->join(); delete g_inputThread; g_inputThread = nullptr; }
 		PadStop();   // after the input thread, which polls the pad
 		if (g_init) {
-			WaitIdle();
+			// The depth copy uses this same queue. A new, confirmed signal
+			// covers even a copy whose own Signal failed after submission.
+			if (!WaitIdle()) return false;
+			for (const auto& slot : terrainPool)
+				if (slot.busy || (slot.value && !WaitFence(slot.fence.Get(), slot.value))) return false;
 			ImGui_ImplDX12_Shutdown();
 			ImGui_ImplWin32_Shutdown();
 			ImGui::DestroyContext();
 		}
+		InvalidateTerrain();
+		for (auto& slot : terrainPool) slot = {};
 		terrainPipeline.Reset();
 		terrainRoot.Reset();
 		CleanupInit();   // frames, command list, fence, heaps, device reference
 		g_init = false;
-		g_queue = nullptr;
+		if (auto* queue = g_queue.exchange(nullptr)) queue->Release();
+		return true;
 	}
 
 	bool InstallOverlay()
