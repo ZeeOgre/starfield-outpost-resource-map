@@ -9,6 +9,9 @@ namespace rs
 	{
 		int panel = 0x70;      // F1: Outpost Resources panel; while the Surface Map is open: the Surface Map overlay
 		int miniMap = 0x71;    // F2: mini map
+		int biome = 0x72;       // F3: biome tint on both maps
+		int coordinates = 0x73; // F4: Surface Map latitude/longitude section (XYZ always shown)
+		int palette = 0x74;     // F5: game/plugin resource colors
 		int zoomIn = 0x6B;     // Num+: mini map zoom in
 		int zoomOut = 0x6D;    // Num-: mini map zoom out
 		int cycle = 0x6E;      // Num.: show one resource at a time (press again to cycle)

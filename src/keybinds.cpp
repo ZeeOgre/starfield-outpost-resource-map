@@ -69,6 +69,9 @@ namespace rs
 			"; The Outpost Resources key also switches the resource squares on the Surface Map while that map is open.\n"
 			"panel=F1\n"
 			"miniMap=F2\n"
+			"biomeOverlay=F3\n"
+			"coordinates=F4\n"
+			"resourceColors=F5\n"
 			"zoomIn=Num+\n"
 			"zoomOut=Num-\n"
 			"cycleResource=Num.\n";
@@ -105,13 +108,14 @@ namespace rs
 			if (eq == std::string::npos || t.empty() || t[0] == ';' || t[0] == '#') continue;
 			const std::string name = Lower(Trim(line.substr(0, eq))), value = Trim(line.substr(eq + 1));
 			int* target = name == "panel" ? &g_keys.panel : name == "minimap" ? &g_keys.miniMap : name == "zoomin" ? &g_keys.zoomIn
+				: name == "biomeoverlay" ? &g_keys.biome : name == "coordinates" ? &g_keys.coordinates : name == "resourcecolors" ? &g_keys.palette
 				: name == "zoomout" ? &g_keys.zoomOut : name == "cycleresource" ? &g_keys.cycle : nullptr;
 			if (!target) { Log("keys: unknown setting '%s' in controls.ini ignored", name.c_str()); continue; }
 			int vk = 0;
 			if (ParseKey(value, vk)) *target = vk;
 			else Log("keys: '%s' is not a key name (setting '%s'), keeping %s", value.c_str(), name.c_str(), KeyName(*target).c_str());
 		}
-		Log("keys: panel=%s miniMap=%s zoomIn=%s zoomOut=%s cycleResource=%s", KeyName(g_keys.panel).c_str(), KeyName(g_keys.miniMap).c_str(), KeyName(g_keys.zoomIn).c_str(),
-			KeyName(g_keys.zoomOut).c_str(), KeyName(g_keys.cycle).c_str());
+		Log("keys: panel=%s miniMap=%s zoomIn=%s zoomOut=%s cycleResource=%s coordinates=%s resourceColors=%s biomeOverlay=%s", KeyName(g_keys.panel).c_str(), KeyName(g_keys.miniMap).c_str(), KeyName(g_keys.zoomIn).c_str(),
+			KeyName(g_keys.zoomOut).c_str(), KeyName(g_keys.cycle).c_str(), KeyName(g_keys.coordinates).c_str(), KeyName(g_keys.palette).c_str(), KeyName(g_keys.biome).c_str());
 	}
 }

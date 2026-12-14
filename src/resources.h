@@ -7,6 +7,24 @@ namespace rs
 	// Set at startup from settings.ini; applies to map cells and their legends.
 	void SetUseGameResourceColors(bool enabled);
 	bool UseGameResourceColors();
+	void SetBiomeOverlay(bool enabled);
+	bool BiomeOverlayEnabled();
+	// UI menu observation only; requests a guarded game-thread diagnostic snapshot.
+	void ObserveHandscanner(bool open);
+	// Verbose-only snapshot after the existing native SurfaceMapState update; no new detour.
+	void LogSurfaceMapMarkers(void* state);
+	struct CoordinateEstimate {
+		bool valid = false;
+		double latitude = 0, longitude = 0; // canonical radians, estimated from native grid centers
+		float xyz[3]{};
+		int generation = -1;
+		unsigned long sampledAt = 0;
+	};
+	// Render thread requests a selected point; native sampling remains on the game thread.
+	void SetCoordinateDisplayEnabled(bool enabled);
+	bool CoordinateSamplingNeeded();
+	void RequestMapCoordinates(float x, float y, float z);
+	void GetCoordinateEstimates(CoordinateEstimate& player, CoordinateEstimate& selected);
 	// Starfield.esm: OutpostBuildAreaRadius (AVIF 0x63FC5) on OutpostBeaconActivator (0x2C60E9) is 150 m.
 	// Baseline for inner ring sentinel -1 and the unchanged resource scan radius.
 	inline constexpr float kOutpostBeaconBuildRadius = 150.f;
@@ -32,7 +50,8 @@ namespace rs
 	{
 		bool valid{ false }; std::string filterName;
 		float heading{}; int filter{ -1 }; bool scanning{};
-		std::vector<MapCellOut> cells; std::vector<MapLegendEntry> legend;
+		std::vector<MapCellOut> cells, biomeCells; std::vector<MapLegendEntry> legend;
+		std::string playerBiome;
 	};
 	// half = half-width of the view in metres, pan = offset of the map centre from the player (metres), mapPx = on-screen size
 	// Only cells that hold a resource are returned. clip: optional world rectangle minx,miny,maxx,maxy.

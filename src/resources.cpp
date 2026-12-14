@@ -28,8 +28,54 @@
 namespace rs
 {
 	static std::atomic<bool> g_useGameResourceColors{ false };
-	void SetUseGameResourceColors(bool enabled) { g_useGameResourceColors.store(enabled); }
+	static std::atomic<bool> g_paletteDirty{ false };
+	void SetUseGameResourceColors(bool enabled) { if (g_useGameResourceColors.exchange(enabled) != enabled) g_paletteDirty = true; }
 	bool UseGameResourceColors() { return g_useGameResourceColors.load(); }
+	static std::atomic<bool> g_biomeOverlay{ false };
+	void SetBiomeOverlay(bool enabled) { if (g_biomeOverlay.exchange(enabled) != enabled) g_paletteDirty = true; }
+	bool BiomeOverlayEnabled() { return g_biomeOverlay.load(); }
+	static std::mutex g_coordinateLock;
+	struct CoordinateRequest { float xyz[3]{}; int generation = -1; DWORD requestedAt = 0; };
+	// Native plain-value surface coordinate: face byte at0, normalized U/V doubles at8/10.
+	struct SurfaceCoordinate { unsigned char face = 255, padding[7]{}; double u = NAN, v = NAN; };
+	static_assert(sizeof(SurfaceCoordinate) == 24);
+	struct CoordinateAnchor { double x = 0, y = 0, lat = 0, lon = 0; std::uint32_t form = 0, handle = 0; SurfaceCoordinate surface; };
+	struct CoordinateCalibration {
+		int generation = -1, count = 0; std::uint32_t planet = 0; std::uintptr_t world = 0; CoordinateAnchor anchors[3]{};
+		unsigned checks = 0; double maxResidual = 0;
+	};
+	static CoordinateCalibration g_coordinateCalibration;
+	static std::unordered_set<std::uint64_t> g_coordinateChecks;
+	static void ObserveCoordinateAnchor(std::uint32_t form, std::uint32_t handle, const float* xyz, const double* pair);
+	static CoordinateRequest g_coordinateRequest;
+	static std::atomic<bool> g_coordinateDisplayEnabled{ false };
+	void SetCoordinateDisplayEnabled(bool enabled) { g_coordinateDisplayEnabled = enabled; }
+	bool CoordinateSamplingNeeded() { return g_coordinateDisplayEnabled.load() || VerboseLogsEnabled(); }
+	static CoordinateEstimate g_playerCoordinates, g_selectedCoordinates;
+	static void RefreshCoordinateEstimates();
+
+	void RequestMapCoordinates(float x, float y, float z)
+	{
+		if (!std::isfinite(x) || !std::isfinite(y) || std::fabs(x) > 1e7f || std::fabs(y) > 1e7f) return;
+		std::lock_guard lock(g_coordinateLock);
+		g_coordinateRequest = { { x, y, z }, MapGeneration(), GetTickCount() };
+	}
+
+	void GetCoordinateEstimates(CoordinateEstimate& player, CoordinateEstimate& selected)
+	{
+		std::lock_guard lock(g_coordinateLock);
+		player = g_playerCoordinates; selected = g_selectedCoordinates;
+		const auto now = GetTickCount(); const int generation = MapGeneration();
+		for (auto* value : { &player, &selected })
+			if (!WorldActive() || value->generation != generation || now - value->sampledAt > 2500) value->valid = false;
+	}
+
+	static std::atomic<bool> g_handscannerOpen{ false };
+	static std::atomic<int> g_scannerDiagnosticRequest{ 0 };
+	void ObserveHandscanner(bool open) {
+		g_handscannerOpen.store(open);
+		if (VerboseLogsEnabled()) g_scannerDiagnosticRequest.store(open ? 2 : 1);
+	}
 	namespace
 	{
 
@@ -104,16 +150,18 @@ namespace rs
 
 		// Read-only diagnostic candidate. A worldspace's biome need not be the biome at
 		// every coordinate, so do not expose it as a verified player/tile biome yet.
-		void ProbeWorldspaceBiome()
+		void ProbeWorldspaceBiome(bool force = false)
 		{
+			if (!addr::Resolve(addr::BiomeAtCell)) return;
 			if (!VerboseLogsEnabled() || !g_haveTask) return;
 			static DWORD lastPoll = 0;
 			const DWORD now = GetTickCount();
-			if (lastPoll && now - lastPoll < 1000) return;
+			if (!force && lastPoll && now - lastPoll < 1000) return;
 			lastPoll = now;
 			std::uintptr_t cell = 0, world = 0, biome = 0, namePtr = 0, editorPtr = 0;
 			std::uint32_t cellId = 0, biomeId = 0;
 			char type[96]{};
+			std::string worldType, biomeType;
 			const char* reason = "player unavailable";
 			bool ready = false;
 			std::string name, editor;
@@ -123,13 +171,19 @@ namespace rs
 			const int generation = MapGeneration();
 			const auto player = GetPlayer();
 			if (player && Rd(player + off::kRefParentCell, cell) && cell && addr::RttiNameOf(cell, type, sizeof(type)) && std::strcmp(type, ".?AVTESObjectCELL@@") == 0 && Rd(cell + off::kFormId, cellId)) {
-				reason = "cell worldspace unavailable or type mismatch";
-				if (Rd(cell + off::kCellWorldspace, world) && world && addr::RttiNameOf(world, type, sizeof(type)) && std::strcmp(type, ".?AVTESWorldSpace@@") == 0) {
-					if (cachedCell == cell && cachedCellId == cellId && cachedWorld == world && cachedGeneration == generation) return;
-					reason = "worldspace biome unavailable or type mismatch";
-					if (Rd(world + off::kWorldspaceBiome, biome) && biome && addr::RttiNameOf(biome, type, sizeof(type)) && std::strcmp(type, ".?AVBGSBiome@@") == 0 && Rd(biome + off::kFormId, biomeId)) {
+				const bool worldRead = Rd(cell + off::kCellWorldspace, world);
+				const bool worldRTTI = worldRead && world && addr::RttiNameOf(world, type, sizeof(type));
+				worldType = worldRTTI ? type : "unavailable";
+				reason = !worldRead ? "worldspace field unreadable" : !world ? "worldspace field is null" : !worldRTTI ? "worldspace RTTI unreadable" : "worldspace RTTI mismatch";
+				if (worldRTTI && std::strcmp(type, ".?AVTESWorldSpace@@") == 0) {
+					if (!force && cachedCell == cell && cachedCellId == cellId && cachedWorld == world && cachedGeneration == generation) return;
+					const bool biomeRead = Rd(world + off::kWorldspaceBiome, biome);
+					const bool biomeRTTI = biomeRead && biome && addr::RttiNameOf(biome, type, sizeof(type));
+					biomeType = biomeRTTI ? type : "unavailable";
+					reason = !biomeRead ? "biome field unreadable" : !biome ? "biome field is null" : !biomeRTTI ? "biome RTTI unreadable" : "biome RTTI mismatch or form ID unreadable";
+					if (biomeRTTI && std::strcmp(type, ".?AVBGSBiome@@") == 0 && Rd(biome + off::kFormId, biomeId)) {
 						if (Rd(biome + off::kBiomeEditorIdStr, editorPtr)) editor = PoolString(editorPtr);
-						if (Rd(biome + off::kBiomeFullNameStr, namePtr)) name = PoolString(namePtr);
+						if (Rd(biome + off::kBiomeFullNameCurrent, namePtr)) name = PoolString(namePtr);
 						if (name.rfind("<ID=", 0) == 0) { const auto end = name.find('>'); if (end != std::string::npos) name.erase(0, end + 1); }
 						ready = !editor.empty() || !name.empty();
 						reason = ready ? "candidate read; biome-at-player still unverified" : "biome strings unavailable";
@@ -140,10 +194,50 @@ namespace rs
 			else { cachedCell = cachedWorld = 0; cachedGeneration = -1; }
 			std::string report = std::to_string(cellId) + ":" + std::to_string(biomeId) + ":" + name + ":" + editor + ":" + reason;
 			static std::string lastReport;
-			if (report != lastReport) {
+			if (force || report != lastReport) {
 				RS_VERBOSE_LOG("biome probe: cell=%08X biome=%08X name='%s' editor='%s' generation=%d result=%s; worldspace metadata only, not per-point classification", cellId, biomeId, name.c_str(), editor.c_str(), generation, reason);
+				RS_VERBOSE_LOG("biome probe chain: player=%p cell=%p world=%p worldRTTI='%s' biome=%p biomeRTTI='%s' forced=%d", reinterpret_cast<void*>(player), reinterpret_cast<void*>(cell), reinterpret_cast<void*>(world), worldType.c_str(), reinterpret_cast<void*>(biome), biomeType.c_str(), force);
 				lastReport = std::move(report);
 			}
+		}
+
+		std::uintptr_t GuardedFormLookup(std::uint32_t id)
+		{
+			const auto address = addr::Resolve(addr::LookupForm); // already gated to verified runtime/RVA
+			if (!address || !id) return 0;
+			__try { return reinterpret_cast<std::uintptr_t (*)(std::uint32_t)>(address)(id); }
+			__except (EXCEPTION_EXECUTE_HANDLER) { return 0; }
+		}
+
+		void LogPlanetBiomeCandidate(std::uint32_t planet, std::uint32_t candidate)
+		{
+			if (!VerboseLogsEnabled() || !g_haveTask) return;
+			static DWORD lastPoll = 0;
+			static std::uint32_t lastPlanet = ~0u, lastCandidate = ~0u;
+			static int lastGeneration = -1;
+			const int generation = MapGeneration();
+			const DWORD now = GetTickCount();
+			if (lastPoll && now - lastPoll < 1000 && planet == lastPlanet && candidate == lastCandidate && generation == lastGeneration) return;
+			lastPoll = now;
+			const auto biome = GuardedFormLookup(candidate);
+			std::uint32_t actualID = 0;
+			char type[96]{};
+			std::uintptr_t namePtr = 0, editorPtr = 0;
+			const bool valid = biome && Rd(biome + off::kFormId, actualID) && actualID == candidate && addr::RttiNameOf(biome, type, sizeof(type)) && std::strcmp(type, ".?AVBGSBiome@@") == 0;
+			std::string name, editor;
+			if (valid) {
+				if (Rd(biome + off::kBiomeFullNameCurrent, namePtr)) name = PoolString(namePtr);
+				if (Rd(biome + off::kBiomeEditorIdStr, editorPtr)) editor = PoolString(editorPtr);
+				if (name.rfind("<ID=", 0) == 0) { const auto end = name.find('>'); if (end != std::string::npos) name.erase(0, end + 1); }
+			}
+			const char* expected = candidate == 0x23C0CE ? "MountainsLifeKreet / Mountains" : candidate == 0x2C9985 ? "VolcanicRoughLifeKreet / Volcanic" : candidate == 0x1DFE04 ? "MountainsNoLife15 / Mountains" : candidate == 0x25F48B ? "HillsNoLife01 / Hills" : candidate == 0xE66AF ? "DesertRockyNoLife09 / Rocky Desert" : "not in supplied reference list";
+			static std::string lastReport;
+			const std::string report = std::to_string(planet) + ":" + std::to_string(candidate) + ":" + std::to_string(generation) + ":" + type + ":" + name + ":" + editor;
+			if (report != lastReport) {
+				RS_VERBOSE_LOG("planet-biome output: existing getPlanet id=52188 planet=%08X secondOutput=%08X lookup=%p observedForm=%08X RTTI='%s' verifiedBIOM=%d name='%s' editor='%s' expected='%s' generation=%d; player biome output; BIOM identity verified against observed boundary crossings", planet, candidate, reinterpret_cast<void*>(biome), actualID, type, valid, name.c_str(), editor.c_str(), expected, generation);
+				lastReport = report;
+			}
+			lastPlanet = planet; lastCandidate = candidate; lastGeneration = generation;
 		}
 
 		// ---------- raw engine calls (POD only, SEH protected) ----------
@@ -163,6 +257,7 @@ namespace rs
 				if (cur0 != planetId) { *why = "Planet not loaded"; return -1; }
 				const std::uintptr_t mgr = *reinterpret_cast<std::uintptr_t*>(G + off::kWorldResourceMgr);
 				if (!mgr) { *why = "Resource manager not ready"; return -1; }
+				LogPlanetBiomeCandidate(static_cast<std::uint32_t>(planetId), static_cast<std::uint32_t>(other));
 				*planetIdOut = planetId;
 				*mgrOut = mgr;
 				*why = nullptr;
@@ -171,6 +266,28 @@ namespace rs
 				*why = "Engine call faulted";
 				return -1;
 			}
+		}
+
+		void LogScannerDiagnostics()
+		{
+			if (!VerboseLogsEnabled() || !g_haveTask) return;
+			const int request = g_scannerDiagnosticRequest.exchange(0);
+			const bool open = g_handscannerOpen.load();
+			static DWORD lastPulse = 0;
+			const DWORD now = GetTickCount();
+			if (!request && (!open || (lastPulse && now - lastPulse < 1000))) return;
+			lastPulse = now;
+			const auto player = GetPlayer();
+			float xyz[3]{};
+			bool positionOK = player != 0;
+			if (player) for (int i = 0; i < 3; ++i) positionOK = Rd(player + off::kRefLocationX + i * 4, xyz[i]) && std::isfinite(xyz[i]) && positionOK;
+			std::uintptr_t cell = 0, world = 0, G = 0, mgr = 0;
+			std::uint32_t cellID = 0;
+			if (player && Rd(player + off::kRefParentCell, cell) && cell) { Rd(cell + off::kFormId, cellID); Rd(cell + off::kCellWorldspace, world); }
+			int planet = 0; const char* why = "world unavailable";
+			const bool worldOK = player && g_resourcesOk && Rd(g_globalG, G) && G && Prepare(player, G, &planet, &mgr, &why) == 0;
+			RS_VERBOSE_LOG("handscanner snapshot: event=%s observedOpen=%d planet=%08X worldValid=%d reason=%s generation=%d cell=%08X world=%p xyzValid=%d xyz=(%.3f,%.3f,%.3f); survey counters/POI anchors not yet instrumented", request == 2 ? "open-observed" : request == 1 ? "close-observed" : "one-second-pulse", open, planet, worldOK, worldOK ? "ready" : why ? why : "unavailable", MapGeneration(), cellID, reinterpret_cast<void*>(world), positionOK, xyz[0], xyz[1], xyz[2]);
+			ProbeWorldspaceBiome(request != 0);
 		}
 
 		// Resources whose area covers the point (x,y,z). Returns count, or -1 on fault.
@@ -272,7 +389,7 @@ namespace rs
 		struct Ctx { bool valid = false; std::uintptr_t mgr = 0, player = 0; int planetId = 0; };
 		Ctx g_ctx;
 
-		struct RegEntry { std::uint32_t formId = 0; std::string edid, name, rarity, type; int rank = 0; unsigned color = 0; };
+		struct RegEntry { std::uint32_t formId = 0; std::string edid, name, rarity, type; int rank = 0; unsigned color = 0, overrideColor = 0, gameColor = 0; bool gameColorValid = false; };
 
 		std::mutex                                  g_mapLock;
 		int                                         g_mapPlanet = 0;
@@ -313,11 +430,151 @@ namespace rs
 				g_coarse.refreshCells = 0;   // the coarse scan is centred on the terrain, not on the player; the fine layer refreshes the ground around the player
 		}
 
+		struct BiomeEntry { std::string name, editor; unsigned color = 0, rgb = 0; };
+		std::unordered_map<std::uint32_t, BiomeEntry> g_biomes;
+		std::unordered_map<std::int64_t, std::uint32_t> g_biomeCells;
+		std::unordered_map<std::int64_t, DWORD> g_biomeRetry;
+		std::string g_playerBiome;
+		bool g_biomeReady = false;
+		DWORD g_biomeCheck = 0, g_biomeReport = 0;
+		unsigned g_biomeQueries = 0, g_biomeHits = 0, g_biomeFailures = 0;
+
+		// Native callers 9788F0/9A961F pass a plain pair of signed grid coordinates.
+		// Main-thread only. No fabricated CELL/reference objects or player movement.
+		std::uint32_t BiomeAtGrid(std::uintptr_t world, int x, int y)
+		{
+			const auto fn = addr::Resolve(addr::BiomeAtCell);
+			if (!g_haveTask || !fn || !world) return 0;
+			const int xy[2] = { x, y };
+			__try { return reinterpret_cast<std::uint32_t (*)(void*, const int*)>(fn)(reinterpret_cast<void*>(world), xy); }
+			__except (EXCEPTION_EXECUTE_HANDLER) { return 0; }
+		}
+
+		const BiomeEntry* CacheBiome(std::uint32_t id)
+		{
+			if (!id || !addr::Resolve(addr::BiomeAtCell)) return nullptr;
+			auto found = g_biomes.find(id);
+			if (found != g_biomes.end()) return &found->second;
+			const auto form = GuardedFormLookup(id);
+			char type[96]{}; std::uint32_t actual = 0, colors[4]{};
+			if (!form || !Rd(form + off::kFormId, actual) || actual != id
+				|| !addr::RttiNameOf(form, type, sizeof(type)) || std::strcmp(type, ".?AVBGSBiome@@") != 0) return nullptr;
+			if (!Rd(form + off::kBiomeColor, colors[0])) return nullptr;
+			const bool rockRead = Rd(form + off::kBiomeRockTint, colors[1]);
+			const bool surface1Read = Rd(form + off::kBiomeSurface1, colors[2]);
+			const bool surface2Read = Rd(form + off::kBiomeSurface2, colors[3]);
+			std::uintptr_t ptr = 0; BiomeEntry e;
+			if (Rd(form + off::kBiomeEditorIdStr, ptr)) e.editor = PoolString(ptr);
+			if (Rd(form + off::kBiomeFullNameCurrent, ptr)) e.name = PoolString(ptr);
+			if (e.name.rfind("<ID=", 0) == 0) { const auto end = e.name.find('>'); if (end != std::string::npos) e.name.erase(0, end + 1); }
+			if (e.name.empty()) e.name = e.editor.empty() ? "Unknown biome" : e.editor;
+			// Compare RGB only: native alpha does not distinguish our fixed-25% tints.
+			// Existing assignments never change as more biomes are encountered in this worldcell.
+			auto collisionWith = [&](unsigned rgb) {
+				std::uint32_t first = 0;
+				for (const auto& [otherId, entry] : g_biomes)
+					if (entry.rgb == rgb && (!first || otherId < first)) first = otherId;
+				return first;
+			};
+			unsigned c = colors[0];
+			const char* selected = "CNAM-main";
+			const char* reason = "main-nonblack";
+			if ((c & 0x00FFFFFFu) == 0) {
+				if (surface1Read) { c = colors[2]; selected = "BMC1-surface1"; reason = "main-black"; }
+				else reason = "main-black-surface1-unreadable";
+			}
+			const auto initialCollision = collisionWith(c & 0x00FFFFFFu);
+			if (initialCollision) {
+				if (rockRead) { c = colors[1]; selected = "BMC3-rockTint"; reason = "chosen-rgb-collision"; }
+				else reason = "chosen-rgb-collision-rockTint-unreadable";
+			}
+			const auto remainingCollision = collisionWith(c & 0x00FFFFFFu);
+			e.rgb = c & 0x00FFFFFFu;
+			// File/native uint32 is AARRGGBB (bytes BGRA); ImGui needs AABBGGRR.
+			e.color = 0x40000000u | ((c >> 16) & 255u) | (c & 0xFF00u) | ((c & 255u) << 16);
+			RS_VERBOSE_LOG("biome record: form=%08X ptr=%p name='%s' editor='%s' CNAM=%08X BMC3=%08X BMC1=%08X BMC2=%08X tintRGB=(%u,%u,%u) opacity=25%% source=loaded-BIOM generation=%d", id, reinterpret_cast<void*>(form), e.name.c_str(), e.editor.c_str(), colors[0], colors[1], colors[2], colors[3], (c >> 16) & 255, (c >> 8) & 255, c & 255, MapGeneration());
+			RS_VERBOSE_LOG("biome tint selection: form=%08X selected=%s reason=%s rgb=%06X initialCollision=%08X unresolvedCollision=%08X reads(main,rock,surface1,surface2)=(1,%d,%d,%d) generation=%d; assignment cached until worldcell/origin reset", id, selected, reason, e.rgb, initialCollision, remainingCollision, rockRead, surface1Read, surface2Read, MapGeneration());
+			return &g_biomes.emplace(id, std::move(e)).first->second;
+		}
+
+		// Native point conversion at 7BD05E..7BD0CC is floor(floatXY * 0.01f), including negative positions.
+		int BiomeGrid(float metres) { return static_cast<int>(std::floor(metres * 0.01f)); }
+
+		bool ReadPlayerBiome(std::uintptr_t player, int* planet, int* biome)
+		{
+			__try { return g_getPlanet && g_getPlanet(reinterpret_cast<void*>(player), planet, biome) != 0; }
+			__except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+		}
+
+		void CheckBiomePath(float px, float py)
+		{
+			const DWORD now = GetTickCount();
+			if (g_biomeCheck && now - g_biomeCheck < 1000) return;
+			if (!std::isfinite(px) || !std::isfinite(py) || std::fabs(px) > 1e7f || std::fabs(py) > 1e7f) { g_biomeReady = false; return; }
+			g_biomeCheck = now;
+			std::uintptr_t world = 0, cell = 0, data = 0;
+			int planet = 0, expected = 0, xy[2]{};
+			char cellType[96]{}; std::uint8_t cellFlags = 0;
+			bool ok = false;
+			if (g_haveTask && addr::Resolve(addr::BiomeAtCell) && Rd(g_globalG, world) && world
+				&& Rd(g_ctx.player + off::kRefParentCell, cell) && cell
+				&& addr::RttiNameOf(cell, cellType, sizeof(cellType)) && std::strcmp(cellType, ".?AVTESObjectCELL@@") == 0
+				&& Rd(cell + off::kCellFlagsCurrent, cellFlags) && !(cellFlags & 1) && Rd(cell + off::kCellData, data) && data
+				&& Rd(data, xy[0]) && Rd(data + 4, xy[1])) {
+				ok = ReadPlayerBiome(g_ctx.player, &planet, &expected);
+			}
+			const int gx = BiomeGrid(px), gy = BiomeGrid(py);
+			const auto observed = ok && planet == g_ctx.planetId ? BiomeAtGrid(world, gx, gy) : 0;
+			const auto* entry = ok ? CacheBiome(static_cast<std::uint32_t>(expected)) : nullptr;
+			const bool ready = entry && observed == static_cast<std::uint32_t>(expected) && observed && gx == xy[0] && gy == xy[1];
+			g_playerBiome = entry ? entry->name : "unavailable";
+			static std::uint32_t lastExpected = 0;
+			if (ready != g_biomeReady || lastExpected != static_cast<std::uint32_t>(expected) || !g_biomeReport) {
+				RS_VERBOSE_LOG("biome path: playerXY=(%.3f,%.3f) nativeGrid=(%d,%d) parentGrid=(%d,%d) expected=%08X queried=%08X validated=%d planet=%08X generation=%d", px, py, gx, gy, xy[0], xy[1], expected, observed, ready, planet, MapGeneration());
+				lastExpected = expected;
+			}
+			if (ready && !g_biomeReady) { // revisit existing scan positions, retain all resource and successful biome results
+				for (Layer* layer : { &g_coarse, &g_fine }) { layer->idx = 0; layer->passDone = false; }
+			}
+			g_biomeReady = ready;
+			if (!g_biomeReport || now - g_biomeReport >= 5000) {
+				RS_VERBOSE_LOG("biome cache: generation=%d validated=%d cells=%zu records=%zu newQueries=%u hits=%u unavailable=%u; cached membership retained across map views", MapGeneration(), ready, g_biomeCells.size(), g_biomes.size(), g_biomeQueries, g_biomeHits, g_biomeFailures);
+				g_biomeReport = now; g_biomeQueries = g_biomeHits = g_biomeFailures = 0;
+			}
+		}
+
+		void SampleBiome(float x, float y)
+		{
+			if (!g_biomeReady) return;
+			const int gx = BiomeGrid(x), gy = BiomeGrid(y);
+			const auto key = Layer::CK(gx, gy);
+			if (g_biomeCells.count(key)) { if (VerboseLogsEnabled()) ++g_biomeHits; return; }
+			const DWORD now = GetTickCount();
+			auto retry = g_biomeRetry.find(key);
+			if (retry != g_biomeRetry.end() && now - retry->second < 5000) return;
+			std::uintptr_t world = 0;
+			const auto id = Rd(g_globalG, world) ? BiomeAtGrid(world, gx, gy) : 0;
+			if (VerboseLogsEnabled()) ++g_biomeQueries;
+			if (!CacheBiome(id)) { g_biomeRetry[key] = now; if (VerboseLogsEnabled()) ++g_biomeFailures; return; }
+			g_biomeRetry.erase(key); g_biomeCells.emplace(key, id); ++g_mapRev;
+			// Bounded detail; aggregate counters above cover the full scan without per-sample log spam.
+			if (g_biomeCells.size() <= 16) RS_VERBOSE_LOG("biome sample: xy=(%.3f,%.3f) grid=(%d,%d) biome=%08X generation=%d", x, y, gx, gy, id, MapGeneration());
+		}
+
 		void FillEntry(RegEntry& e, size_t index)
 		{
 			ParseEdid(e.edid, e.type, e.rarity, e.name);
 			e.rank = RarityRank(e.rarity);
-			e.color = kPalette[index % (sizeof(kPalette) / sizeof(kPalette[0]))];
+			e.color = e.overrideColor = kPalette[index % (sizeof(kPalette) / sizeof(kPalette[0]))];
+		}
+
+		void ApplyPaletteChange() // caller holds g_mapLock; never rescans resource/biome membership
+		{
+			if (!g_paletteDirty.exchange(false)) return;
+			const bool game = UseGameResourceColors();
+			for (auto& entry : g_reg) entry.color = game && entry.gameColorValid ? entry.gameColor : entry.overrideColor;
+			++g_mapRev;
+			RS_VERBOSE_LOG("map appearance: resourcePalette=%s biomeOverlay=%d; cached colors and membership preserved", game ? "game" : "override", BiomeOverlayEnabled());
 		}
 
 			// A new planet (or the first one after a load or reload) starts from an empty map: nothing is read from or written to disk.
@@ -326,6 +583,7 @@ namespace rs
 			InitLayers();
 			g_mapPlanet = planet;
 			++g_mapGen;
+			g_biomes.clear(); g_biomeCells.clear(); g_biomeRetry.clear(); g_playerBiome.clear(); g_biomeReady = false; g_biomeCheck = g_biomeReport = 0;
 			g_reg.clear(); g_regByForm.clear(); g_regByPtr.clear(); g_fine.Clear(); g_coarse.Clear(); g_filter = -1;
 			Log("map: new planet %d, scanning from scratch", planet);
 		}
@@ -347,17 +605,20 @@ namespace rs
 				e.formId = fid;
 				e.edid = PoolString(edidPtr);
 				FillEntry(e, g_reg.size());
-				if (UseGameResourceColors()) {
+				{ // Cache both palettes once per resource; runtime toggles only recolor cached entries.
 					char typeName[96]{};
 					float rgb[3]{};
 					addr::RttiNameOf(ptr, typeName, sizeof(typeName));
-					bool valid = std::strcmp(typeName, ".?AVBGSResource@@") == 0 && e.edid.rfind("Res", 0) == 0 && Rd(ptr + off::kResourceSurfaceColor, rgb[0]) && Rd(ptr + off::kResourceSurfaceColor + 4, rgb[1]) && Rd(ptr + off::kResourceSurfaceColor + 8, rgb[2]);
+					bool valid = addr::Resolve(addr::BiomeAtCell) && std::strcmp(typeName, ".?AVBGSResource@@") == 0 && e.edid.rfind("Res", 0) == 0 && Rd(ptr + off::kResourceSurfaceColor, rgb[0]) && Rd(ptr + off::kResourceSurfaceColor + 4, rgb[1]) && Rd(ptr + off::kResourceSurfaceColor + 8, rgb[2]);
 					for (float value : rgb) valid = valid && std::isfinite(value) && value >= 0.f && value <= 1.f;
 					if (valid) {
 						const auto channel = [](float value) { return static_cast<unsigned>(std::lround(value * 255.f)); };
-						e.color = 0xFF000000u | channel(rgb[0]) | (channel(rgb[1]) << 8) | (channel(rgb[2]) << 16);
-						RS_VERBOSE_LOG("resource palette: %s form=%08X source=game-surfaceColor rgb=(%.4f,%.4f,%.4f)", e.edid.c_str(), fid, rgb[0], rgb[1], rgb[2]);
-					} else Log("resource palette: %s form=%08X game color unavailable/invalid; using override palette", e.edid.c_str(), fid);
+						e.gameColor = 0xFF000000u | channel(rgb[0]) | (channel(rgb[1]) << 8) | (channel(rgb[2]) << 16);
+						e.gameColorValid = true;
+						if (UseGameResourceColors()) e.color = e.gameColor;
+						RS_VERBOSE_LOG("resource palette: %s form=%08X source=loaded-IRES-TINC field=E0 rgb=(%.9f,%.9f,%.9f)", e.edid.c_str(), fid, rgb[0], rgb[1], rgb[2]);
+						RS_VERBOSE_LOG("resource color bytes: %s form=%08X TINC_RGB=(%u,%u,%u) displayABGR=%08X", e.edid.c_str(), fid, channel(rgb[0]), channel(rgb[1]), channel(rgb[2]), e.gameColor);
+					} else if (UseGameResourceColors()) Log("resource palette: %s form=%08X loaded IRES TINC unavailable/invalid; using override palette", e.edid.c_str(), fid);
 				}
 				idx = static_cast<int>(g_reg.size());
 				g_regByForm[fid] = idx;
@@ -420,7 +681,8 @@ namespace rs
 			for (; L.idx < L.offsets.size(); ++L.idx) {
 				const int ox = L.offsets[L.idx].first, oy = L.offsets[L.idx].second;
 				const int ix = L.cx + ox, iy = L.cy + oy;
-				if ((L.idx & 1023) == 0) { QueryPerformanceCounter(&now); if (now.QuadPart > deadlineTicks) return true; }
+				if ((L.idx & (g_biomeReady ? 63 : 1023)) == 0) { QueryPerformanceCounter(&now); if (now.QuadPart > deadlineTicks) return true; }
+				SampleBiome((ix + 0.5f) * L.cell, (iy + 0.5f) * L.cell);
 				const std::uint64_t cur = L.Get(ix, iy);
 				if (cur != kUnscanned && !(L.rescanning && cur == 0) && ox * ox + oy * oy > near2) continue;   // already scanned and not close to the centre: keep it (empty ones are asked again while rescanning)
 				if (!ProbeCell(L, ix, iy, pz, cur != kUnscanned)) { g_ctx.valid = false; return true; }
@@ -460,6 +722,7 @@ namespace rs
 					// after a loading screen the game may have re-centred its coordinates on the new spot (even on the same planet), so what was scanned before no longer applies
 					if (g_worldGone.exchange(false)) g_mapPlanet = 0;
 					if (g_mapPlanet != g_ctx.planetId) LoadGrid(g_ctx.planetId);
+					CheckBiomePath(px, py);
 					LARGE_INTEGER fq, now;
 					QueryPerformanceFrequency(&fq);
 					QueryPerformanceCounter(&now);
@@ -595,9 +858,11 @@ namespace rs
 					if (pl && Prepare(pl, G, &pid, &mgr, &why) != 0 && std::strcmp(why, "Engine call faulted") != 0) g_worldGone.store(true, std::memory_order_relaxed);
 				}
 			}
-			if (!g_wantArea.load(std::memory_order_relaxed) && !g_wantMap.load(std::memory_order_relaxed)) return;   // nothing is shown: do no work
+			LogScannerDiagnostics(); // remains active with views hidden, verbose-only and on game thread
+			if (!g_wantArea.load(std::memory_order_relaxed) && !g_wantMap.load(std::memory_order_relaxed)) { RefreshCoordinateEstimates(); return; }   // nothing is shown: do no work
 			ProbeWorldspaceBiome(); // once-second identity check; successful metadata cached by cell/world/generation
 			if (g_wantMap.load(std::memory_order_relaxed)) MapFrame();
+			RefreshCoordinateEstimates();
 			const DWORD now = GetTickCount();
 			if (!g_job.active) {
 				if (now - g_lastTick < 250) return;
@@ -667,6 +932,365 @@ namespace rs
 		};
 	}
 
+	// POD native-call boundary: inferred from native callers 16DE577..594 and 91099D..9DF,
+	// gated to independently mapped format-5 IDs. Angles are diagnostic raw A/B until axis,
+	// placement-vs-reference semantics and effective precision have been checked in game.
+	static bool DiagnosticReferenceAngles(std::uintptr_t ref, std::uint32_t* planet, double* pair)
+	{
+		const auto fn = addr::Resolve(addr::ReferencePlanetAngles);
+		if (!fn || !ref) return false;
+		__try {
+			reinterpret_cast<void (*)(std::uint32_t*, double*, void*, void*)>(fn)(planet, pair, reinterpret_cast<void*>(ref), nullptr);
+			return *planet != 0 && std::isfinite(pair[0]) && std::isfinite(pair[1]);
+		} __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+	}
+
+	static bool DiagnosticGridAngles(std::uintptr_t world, const float* xyz, double* pair)
+	{
+		const auto fn = addr::Resolve(addr::PointSurfaceAngles);
+		if (!fn || !world) return false;
+		__try {
+			reinterpret_cast<void (*)(void*, double*, const float*)>(fn)(reinterpret_cast<void*>(world), pair, xyz);
+			return std::isfinite(pair[0]) && std::isfinite(pair[1]);
+		} __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+	}
+
+	static bool ReadGridSurfaceCoordinate(std::uintptr_t world, int gx, int gy, SurfaceCoordinate* out)
+	{
+		const auto fn = addr::Resolve(addr::GridSurfaceCoordinate); unsigned char mode = 0;
+		if (!world || !fn || !Rd(world + off::kWorldSurfaceMode, mode)) return false;
+		const auto context = world + (mode == 3 ? off::kWorldSurfaceContextAlt : off::kWorldSurfaceContext);
+		const int xy[2] = { gx, gy };
+		__try { reinterpret_cast<void (*)(void*, SurfaceCoordinate*, const void*, const int*)>(fn)(reinterpret_cast<void*>(world), out, reinterpret_cast<const void*>(context), xy); }
+		__except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+		return out->face <= 3 && std::isfinite(out->u) && std::isfinite(out->v) && std::fabs(out->u) <= 0.500001 && std::fabs(out->v) <= 0.500001;
+	}
+
+	static bool ProjectSurfaceCoordinate(const SurfaceCoordinate* point, double* pair)
+	{
+		const auto fn = addr::Resolve(addr::SurfaceCoordinateAngles);
+		if (!fn || point->face > 3 || !std::isfinite(point->u) || !std::isfinite(point->v)
+			|| std::fabs(point->u) > 0.5 || std::fabs(point->v) > 0.5) return false;
+		// Pure native projection math: no POI lookup, memory scan or coordinate quantization.
+		__try { reinterpret_cast<void (*)(double*, const SurfaceCoordinate*)>(fn)(pair, point); }
+		__except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+		return std::isfinite(pair[0]) && std::isfinite(pair[1]);
+	}
+
+	static bool FitCoordinates(const CoordinateCalibration& fit, double x, double y, double& lat, double& lon, bool& inside)
+	{
+		constexpr double pi = 3.1415926535897932384626433832795;
+		if (fit.count != 3) return false;
+		const auto& a = fit.anchors[0]; const auto& b = fit.anchors[1]; const auto& c = fit.anchors[2];
+		const double det = (b.y-c.y)*(a.x-c.x) + (c.x-b.x)*(a.y-c.y);
+		if (std::fabs(det) < 10000.0) return false; // at least one 100m grid-square area
+		const double wa = ((b.y-c.y)*(x-c.x) + (c.x-b.x)*(y-c.y)) / det;
+		const double wb = ((c.y-a.y)*(x-c.x) + (a.x-c.x)*(y-c.y)) / det;
+		const double wc = 1.0-wa-wb;
+		if (a.surface.face != b.surface.face || a.surface.face != c.surface.face) return false;
+		SurfaceCoordinate surface;
+		surface.face = a.surface.face;
+		surface.u = wa*a.surface.u + wb*b.surface.u + wc*c.surface.u;
+		surface.v = wa*a.surface.v + wb*b.surface.v + wc*c.surface.v;
+		double pair[2] = { NAN, NAN };
+		if (!ProjectSurfaceCoordinate(&surface, pair)) return false;
+		lat = pair[1]; lon = std::remainder(pair[0], 2*pi);
+		inside = wa >= -1e-9 && wb >= -1e-9 && wc >= -1e-9;
+		return std::isfinite(lat) && std::isfinite(lon) && std::fabs(lat) <= pi*0.5;
+	}
+
+	static void ObserveCoordinateAnchor(std::uint32_t form, std::uint32_t handle, const float* xyz, const double* pair)
+	{
+		if (!handle || !std::isfinite(pair[0]) || !std::isfinite(pair[1])) return;
+		const int gx = BiomeGrid(xyz[0]), gy = BiomeGrid(xyz[1]);
+		const auto key = (std::uint64_t(static_cast<std::uint32_t>(gx)) << 32) | static_cast<std::uint32_t>(gy);
+		const double x = (gx + 0.5)*100.0, y = (gy + 0.5)*100.0;
+		std::uintptr_t world = 0; std::uint32_t planet = 0; SurfaceCoordinate surface; double projected[2] = { NAN, NAN };
+		if (!Rd(g_globalG, world) || !world || !Rd(world + off::kWorldPlanetId, planet) || !planet || !ReadGridSurfaceCoordinate(world, gx, gy, &surface)
+			|| !ProjectSurfaceCoordinate(&surface, projected)
+			|| std::fabs(projected[0]-pair[0]) > 1e-9 || std::fabs(projected[1]-pair[1]) > 1e-9) {
+			RS_VERBOSE_LOG("coordinate calibration: rejected POI form=%08X face=%u U=%.12g V=%.12g projectedRaw=(%.9f,%.9f) referenceRaw=(%.9f,%.9f); surface/native-angle disagreement, no model anchor stored", form, unsigned(surface.face), surface.u, surface.v, projected[0], projected[1], pair[0], pair[1]); return;
+		}
+		std::lock_guard lock(g_coordinateLock);
+		auto& fit = g_coordinateCalibration;
+		if (fit.generation != MapGeneration() || fit.planet != planet || fit.world != world) { fit = {}; fit.generation = MapGeneration(); fit.planet = planet; fit.world = world; g_coordinateChecks.clear(); }
+		for (int i = 0; i < fit.count; ++i) if (fit.anchors[i].x == x && fit.anchors[i].y == y) return;
+		if (fit.count && surface.face != fit.anchors[0].surface.face) return; // fit one native face at a time
+		if (fit.count < 3) {
+			if (fit.count == 2) {
+				const auto& a = fit.anchors[0]; const auto& b = fit.anchors[1];
+				if (std::fabs((b.x-a.x)*(y-a.y) - (b.y-a.y)*(x-a.x)) < 10000.0) return;
+			}
+			fit.anchors[fit.count++] = { x, y, pair[1], pair[0], form, handle, surface };
+			RS_VERBOSE_LOG("coordinate calibration anchor: slot=%d form=%08X handle=%08X refXY=(%.3f,%.3f) nativeCenterXY=(%.3f,%.3f) Lat(Y)=%.9f Lon(X)=%.9f face=%u U=%.12g V=%.12g generation=%d", fit.count, form, handle, xyz[0], xyz[1], x, y, pair[1], pair[0], unsigned(surface.face), surface.u, surface.v, fit.generation);
+			if (fit.count == 3) RS_VERBOSE_LOG("coordinate calibration: first three non-collinear distinct POI grid centers collected; XYZ-to-native-surface affine model plus native nonlinear angular projection; awaiting independent check generation=%d", fit.generation);
+			if (fit.count == 3) {
+				const auto& a = fit.anchors[0]; const auto& b = fit.anchors[1]; const auto& c = fit.anchors[2];
+				const double det = (b.x-a.x)*(c.y-a.y)-(b.y-a.y)*(c.x-a.x);
+				const double ux = ((b.surface.u-a.surface.u)*(c.y-a.y)-(c.surface.u-a.surface.u)*(b.y-a.y))/det;
+				const double uy = ((b.x-a.x)*(c.surface.u-a.surface.u)-(c.x-a.x)*(b.surface.u-a.surface.u))/det;
+				const double vx = ((b.surface.v-a.surface.v)*(c.y-a.y)-(c.surface.v-a.surface.v)*(b.y-a.y))/det;
+				const double vy = ((b.x-a.x)*(c.surface.v-a.surface.v)-(c.x-a.x)*(b.surface.v-a.surface.v))/det;
+				RS_VERBOSE_LOG("coordinate formula: face=%u U=%.12g + %.12g*X + %.12g*Y V=%.12g + %.12g*X + %.12g*Y generation=%d; then native surface-to-angle projection, planet/worldcell-specific", unsigned(a.surface.face), a.surface.u-ux*a.x-uy*a.y, ux, uy, a.surface.v-vx*a.x-vy*a.y, vx, vy, fit.generation);
+			}
+			return;
+		}
+		if (!g_coordinateChecks.insert(key).second) return;
+		double lat = 0, lon = 0; bool inside = false;
+		if (!FitCoordinates(fit, x, y, lat, lon, inside)) return;
+		constexpr double pi = 3.1415926535897932384626433832795;
+		const double residual = std::hypot(lat-pair[1], std::remainder(lon-pair[0], 2*pi)*std::cos(pair[1]));
+		++fit.checks; fit.maxResidual = std::max(fit.maxResidual, residual);
+		RS_VERBOSE_LOG("coordinate calibration check: form=%08X nativeCenterXY=(%.3f,%.3f) fitLat(Y)=%.9f fitLon(X)=%.9f nativeLat(Y)=%.9f nativeLon(X)=%.9f angularResidual=%.12g maxResidual=%.12g checks=%u accepted=%d insideAnchorTriangle=%d generation=%d; 5e-7 rad acceptance threshold is not a metre-accuracy guarantee", form, x, y, lat, lon, pair[1], pair[0], residual, fit.maxResidual, fit.checks, fit.maxResidual <= 5e-7, inside, fit.generation);
+	}
+
+	// Four native readings are coordinates of 100m CELL CENTERS, not of arbitrary
+	// POI XYZ sharing those cells. Native 78D660 adds 0.5 before normalizing each grid
+	// axis (constant 4F046A8=0.5). Interpolate that centered lattice, not POI positions.
+	static void RefreshCoordinateEstimates()
+	{
+		constexpr double pi = 3.1415926535897932384626433832795;
+		struct AngularNode { double lon, lat; };
+		static std::unordered_map<std::uint64_t, AngularNode> nodes;
+		static int cacheGeneration = -1, cachePlanet = 0;
+		static std::uintptr_t cacheWorld = 0;
+		static DWORD lastPoll = 0;
+		const DWORD now = GetTickCount();
+		if (lastPoll && now - lastPoll < 1000) return;
+		lastPoll = now;
+		CoordinateRequest request; CoordinateCalibration calibration;
+		{ std::lock_guard lock(g_coordinateLock); request = g_coordinateRequest; calibration = g_coordinateCalibration; }
+		const int generation = MapGeneration();
+		const bool wantSelected = request.generation == generation && now - request.requestedAt <= 2500;
+		if (!CoordinateSamplingNeeded() && !wantSelected) return;
+		CoordinateEstimate player, selected;
+		player.generation = selected.generation = generation;
+		player.sampledAt = selected.sampledAt = now;
+		std::uintptr_t world = 0;
+		int planet = 0, biome = 0; std::uint32_t worldPlanet = 0;
+		const auto ref = GetPlayer();
+		const bool context = g_haveTask && g_ctx.valid && !g_worldGone.load()
+			&& addr::Resolve(addr::PointSurfaceAngles) && ref && Rd(g_globalG, world) && world
+			&& ReadPlayerBiome(ref, &planet, &biome) && planet != 0 && planet == g_ctx.planetId
+			&& Rd(world + off::kWorldPlanetId, worldPlanet) && worldPlanet == static_cast<std::uint32_t>(planet);
+		if (context) {
+			if (cacheGeneration != generation || cachePlanet != planet || cacheWorld != world) {
+				nodes.clear(); cacheGeneration = generation; cachePlanet = planet; cacheWorld = world;
+				RS_VERBOSE_LOG("coordinate cache: reset generation=%d planet=%08X world=%p; native 100m center lattice", generation, planet, reinterpret_cast<void*>(world));
+			}
+			unsigned newQueries = 0, cacheHits = 0;
+			auto nodeAt = [&](int gx, int gy, AngularNode& out) {
+				const auto key = (std::uint64_t(static_cast<std::uint32_t>(gx)) << 32) | static_cast<std::uint32_t>(gy);
+				const auto found = nodes.find(key);
+				if (found != nodes.end()) { out = found->second; ++cacheHits; return true; }
+				const float center[3] = { (gx + 0.5f) * 100.f, (gy + 0.5f) * 100.f, 0.f };
+				if (BiomeGrid(center[0]) != gx || BiomeGrid(center[1]) != gy) return false;
+				double raw[2] = { NAN, NAN }; ++newQueries;
+				if (!DiagnosticGridAngles(world, center, raw) || std::fabs(raw[0]) > pi + 1e-9 || std::fabs(raw[1]) > pi * 0.5 + 1e-9) return false;
+				out = { raw[0], raw[1] }; nodes.emplace(key, out);
+				RS_VERBOSE_LOG("coordinate grid node: generation=%d grid=(%d,%d) centerXY=(%.3f,%.3f) Lat(Y)=%.9f Lon(X)=%.9f source=native-center", generation, gx, gy, center[0], center[1], out.lat, out.lon);
+				return true;
+			};
+			auto estimate = [&](const char* role, const float* xyz, CoordinateEstimate& out) {
+				std::memcpy(out.xyz, xyz, sizeof(out.xyz));
+				if (!std::isfinite(xyz[0]) || !std::isfinite(xyz[1]) || std::fabs(xyz[0]) > 1e7f || std::fabs(xyz[1]) > 1e7f) return;
+				const double latticeX = double(xyz[0]) / 100.0 - 0.5;
+				const double latticeY = double(xyz[1]) / 100.0 - 0.5;
+				const int x0 = static_cast<int>(std::floor(latticeX)), y0 = static_cast<int>(std::floor(latticeY));
+				const double fx = latticeX - x0, fy = latticeY - y0;
+				double modelLat = 0, modelLon = 0; bool withinTriangle = false;
+				if (calibration.generation == generation && calibration.planet == worldPlanet && calibration.world == world && calibration.checks > 0 && calibration.maxResidual <= 5e-7
+					&& FitCoordinates(calibration, xyz[0], xyz[1], modelLat, modelLon, withinTriangle)) {
+					out.latitude = modelLat; out.longitude = modelLon; out.valid = true;
+					RS_VERBOSE_LOG("coordinate estimate: role=%s xyz=(%.3f,%.3f,%.3f) Lat(Y)=%.9f Lon(X)=%.9f source=calibrated-native-projection checks=%u maxControlResidual=%.12g insideAnchorTriangle=%d planet=%08X generation=%d; continuous estimate, accuracy unverified away from control points", role, xyz[0], xyz[1], xyz[2], out.latitude, out.longitude, calibration.checks, calibration.maxResidual, withinTriangle, planet, generation);
+					return;
+				}
+				AngularNode corners[4]{};
+				if (!nodeAt(x0, y0, corners[0]) || !nodeAt(x0 + 1, y0, corners[1])
+					|| !nodeAt(x0, y0 + 1, corners[2]) || !nodeAt(x0 + 1, y0 + 1, corners[3])) return;
+				const double weights[] = { (1-fx)*(1-fy), fx*(1-fy), (1-fx)*fy, fx*fy };
+				double vector[3]{};
+				// Blend unit vectors: longitude wrap at +/-pi is handled without an artificial discontinuity.
+				for (int i = 0; i < 4; ++i) {
+					const double radius = std::cos(corners[i].lat);
+					vector[0] += weights[i] * radius * std::cos(corners[i].lon);
+					vector[1] += weights[i] * radius * std::sin(corners[i].lon);
+					vector[2] += weights[i] * std::sin(corners[i].lat);
+				}
+				const double horizontal = std::hypot(vector[0], vector[1]);
+				if (!std::isfinite(horizontal) || !std::isfinite(vector[2]) || std::hypot(horizontal, vector[2]) < 0.5) return;
+				out.latitude = std::atan2(vector[2], horizontal);
+				out.longitude = std::atan2(vector[1], vector[0]); out.valid = true;
+				double fitLat = 0, fitLon = 0; bool inside = false;
+				const bool fitAvailable = calibration.generation == generation && calibration.planet == worldPlanet && calibration.world == world && FitCoordinates(calibration, xyz[0], xyz[1], fitLat, fitLon, inside);
+				const double gridLat = out.latitude, gridLon = out.longitude;
+				const double fitDelta = fitAvailable ? std::hypot(fitLat-gridLat, std::remainder(fitLon-gridLon, 2*pi)*std::cos(gridLat)) : NAN;
+				// Unvalidated models remain diagnostic; the checked model takes the fast path above.
+				RS_VERBOSE_LOG("coordinate method: role=%s selected=%s fitAvailable=%d independentChecks=%u insideAnchorTriangle=%d fitVsGridRadians=%.12g fitLat(Y)=%.9f fitLon(X)=%.9f gridInterpolationLat(Y)=%.9f gridInterpolationLon(X)=%.9f generation=%d", role, "cached-grid-interpolation", fitAvailable, calibration.checks, inside, fitDelta, fitLat, fitLon, gridLat, gridLon, generation);
+				AngularNode raw{};
+				const bool rawValid = nodeAt(BiomeGrid(xyz[0]), BiomeGrid(xyz[1]), raw);
+				RS_VERBOSE_LOG("coordinate estimate: role=%s xyz=(%.3f,%.3f,%.3f) Lat(Y)=%.9f Lon(X)=%.9f nativeGridValid=%d nativeLat(Y)=%.9f nativeLon(X)=%.9f stencil=(%d,%d)..(%d,%d) weights=(%.6f,%.6f,%.6f,%.6f) planet=%08X generation=%d source=estimated-native-centers-see-coordinate-method; estimate, accuracy unverified", role, xyz[0], xyz[1], xyz[2], out.latitude, out.longitude, rawValid, raw.lat, raw.lon, x0, y0, x0+1, y0+1, weights[0], weights[1], weights[2], weights[3], planet, generation);
+			};
+			float xyz[3]{}; bool position = true;
+			for (int i = 0; i < 3; ++i) position = Rd(ref + off::kRefLocationX + i*4, xyz[i]) && position;
+			if (position) estimate("player", xyz, player);
+			if (wantSelected) estimate("cursor-or-center", request.xyz, selected);
+			RS_VERBOSE_LOG("coordinate cache: generation=%d nodes=%zu newQueries=%u hits=%u playerValid=%d selectedValid=%d; successful nodes reused across map views", generation, nodes.size(), newQueries, cacheHits, player.valid, selected.valid);
+		} else {
+			RS_VERBOSE_LOG("coordinate estimate: context unavailable generation=%d; no geographic estimate published", generation);
+		}
+		{ std::lock_guard lock(g_coordinateLock); g_playerCoordinates = player; g_selectedCoordinates = selected; }
+	}
+
+	static void LogReferenceAngleSample(const char* role, std::uintptr_t ref, std::uint32_t markerHandle)
+	{
+		std::uint32_t id = 0, planet = 0; float xyz[3]{};
+		if (!ref || !Rd(ref + off::kFormId, id)) return;
+		for (int i = 0; i < 3; ++i) if (!Rd(ref + off::kRefLocationX + 4 * i, xyz[i])) return;
+		for (float value : xyz) if (!std::isfinite(value) || std::fabs(value) > 1e7f) return;
+		double pair[2] = { NAN, NAN }, grid[2] = { NAN, NAN };
+		const bool read = DiagnosticReferenceAngles(ref, &planet, pair);
+		std::uintptr_t world = 0, cell = 0; std::uint32_t worldPlanet = 0, cellId = 0;
+		Rd(ref + off::kRefParentCell, cell); if (cell) Rd(cell + off::kFormId, cellId);
+		const bool gridRead = read && Rd(g_globalG, world) && world && Rd(world + off::kWorldPlanetId, worldPlanet)
+			&& worldPlanet == planet && DiagnosticGridAngles(world, xyz, grid);
+		if (read && gridRead && std::strncmp(role, "marker-", 7) == 0 && pair[0] == grid[0] && pair[1] == grid[1])
+			ObserveCoordinateAnchor(id, markerHandle, xyz, pair);
+		RS_VERBOSE_LOG("position angle probe: role=%s form=%08X handle=%08X cell=%08X planet=%08X xyz=(%.3f,%.3f,%.3f) referenceRead=%d rawA=%.9f rawB=%.9f candidateLat(Y)=%.9f candidateLon(X)=%.9f gridRead=%d gridA=%.9f gridB=%.9f matches100mGrid=%d generation=%d; raw doubles, axis order/POI-anchor semantics pending; not a 1m precision claim", role, id, markerHandle, cellId, planet, xyz[0], xyz[1], xyz[2], read, pair[0], pair[1], pair[1], pair[0], gridRead, grid[0], grid[1], read && gridRead && pair[0] == grid[0] && pair[1] == grid[1], MapGeneration());
+	}
+
+	// 2B6860 mirrors the engine's GetSmartPointer(handle, NiPointer&) wrapper. It
+	// transfers a retained object into the output; 384600 is the same release used
+	// by the wrapper for its previous output. Never treat a native handle as a FormID.
+	static bool DiagnosticResolveHandle(std::uint32_t handle, std::uintptr_t* owned)
+	{
+		const auto lookup = addr::Resolve(addr::ResolveReferenceHandle);
+		if (!handle || !lookup || !addr::Resolve(addr::ReleaseReference)) return false;
+		__try { return reinterpret_cast<bool (*)(const std::uint32_t*, std::uintptr_t*)>(lookup)(&handle, owned); }
+		__except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+	}
+
+	static void DiagnosticReleaseReference(std::uintptr_t ref)
+	{
+		const auto release = addr::Resolve(addr::ReleaseReference);
+		if (!ref || !release) return;
+		__try { reinterpret_cast<void (*)(void*)>(release)(reinterpret_cast<void*>(ref)); }
+		__except (EXCEPTION_EXECUTE_HANDLER) { RS_VERBOSE_LOG("POI reference release: fault ref=%p", reinterpret_cast<void*>(ref)); }
+	}
+
+	// Validate the MSVC RTTI base list rather than guessing from derived class names.
+	// Same public ABI structures used by the existing beacon property-sheet reader.
+	static bool DiagnosticIsReference(std::uintptr_t ref)
+	{
+		__try {
+			const auto vt = *reinterpret_cast<const std::uintptr_t*>(ref);
+			const auto col = *reinterpret_cast<const std::uintptr_t*>(vt - 8);
+			const auto* c = reinterpret_cast<const std::uint32_t*>(col);
+			if (c[0] != 1 || c[1] != 0 || g_base + c[5] != col) return false;
+			const auto* hierarchy = reinterpret_cast<const std::uint32_t*>(g_base + c[4]);
+			if (!hierarchy[2] || hierarchy[2] > 256) return false;
+			const auto* bases = reinterpret_cast<const std::uint32_t*>(g_base + hierarchy[3]);
+			for (std::uint32_t i = 0; i < hierarchy[2]; ++i) {
+				const auto* bd = reinterpret_cast<const std::uint32_t*>(g_base + bases[i]);
+				const auto* name = reinterpret_cast<const char*>(g_base + bd[0] + 16);
+				if (std::strcmp(name, ".?AVTESObjectREFR@@") == 0) return true;
+			}
+		} __except (EXCEPTION_EXECUTE_HANDLER) {}
+		return false;
+	}
+
+	static void LogMarkerHandleReference(std::uint32_t handle, const float* markerXYZ)
+	{
+		if (!handle) return; // synthetic player/center marker has no native handle
+		struct OwnedReference {
+			std::uintptr_t ptr = 0;
+			~OwnedReference() { DiagnosticReleaseReference(ptr); }
+		} ref;
+		const bool resolved = DiagnosticResolveHandle(handle, &ref.ptr);
+		std::uint32_t formId = 0; char type[128]{};
+		const bool isReference = ref.ptr && DiagnosticIsReference(ref.ptr);
+		const bool identity = isReference && Rd(ref.ptr + off::kFormId, formId) && formId
+			&& GuardedFormLookup(formId) == ref.ptr;
+		if (ref.ptr) addr::RttiNameOf(ref.ptr, type, sizeof(type));
+		float xyz[3] = { NAN, NAN, NAN }; bool position = identity;
+		for (int i = 0; i < 3 && identity; ++i)
+			position = Rd(ref.ptr + off::kRefLocationX + i * 4, xyz[i]) && std::isfinite(xyz[i]) && position;
+		const float delta = position ? std::hypot(std::hypot(xyz[0] - markerXYZ[0], xyz[1] - markerXYZ[1]), xyz[2] - markerXYZ[2]) : NAN;
+		RS_VERBOSE_LOG("POI handle resolution: handle=%08X resolved=%d ref=%p form=%08X RTTI='%s' referenceBase=%d formLookupMatch=%d xyzValid=%d markerXYZ=(%.3f,%.3f,%.3f) refXYZ=(%.3f,%.3f,%.3f) deltaMetres=%.6f generation=%d; reference retained through angle query", handle, resolved, reinterpret_cast<void*>(ref.ptr), formId, type, isReference, identity, position, markerXYZ[0], markerXYZ[1], markerXYZ[2], xyz[0], xyz[1], xyz[2], delta, MapGeneration());
+		if (resolved && identity && position) LogReferenceAngleSample("marker-handle-reference", ref.ptr, handle);
+	}
+
+	void LogSurfaceMapMarkers(void* state)
+	{
+		if (!CoordinateSamplingNeeded() || !g_haveTask || !addr::Resolve(addr::ReferencePlanetAngles)) return;
+		const bool verbose = VerboseLogsEnabled();
+		if (!verbose) {
+			std::uintptr_t world = 0; std::uint32_t planet = 0;
+			Rd(g_globalG, world); if (world) Rd(world + off::kWorldPlanetId, planet);
+			std::lock_guard lock(g_coordinateLock);
+			if (g_coordinateCalibration.generation == MapGeneration() && g_coordinateCalibration.world == world
+				&& g_coordinateCalibration.planet == planet && g_coordinateCalibration.checks > 0) return;
+		}
+		static DWORD lastFrame = 0, lastPoll = 0;
+		static int generation = -1;
+		static std::uintptr_t previousState = 0;
+		static std::unordered_map<std::uint64_t, std::uint64_t> seen;
+		const DWORD now = GetTickCount();
+		const bool reopened = !lastFrame || now - lastFrame > 500 || previousState != reinterpret_cast<std::uintptr_t>(state);
+		lastFrame = now; previousState = reinterpret_cast<std::uintptr_t>(state);
+		if (!reopened && lastPoll && now - lastPoll < 1000) return;
+		lastPoll = now;
+		if (generation != MapGeneration()) { generation = MapGeneration(); seen.clear(); }
+		const auto self = reinterpret_cast<std::uintptr_t>(state);
+		std::uintptr_t vt = 0, begin = 0, end = 0, capacity = 0;
+		if (!self || !Rd(self, vt) || vt != addr::Resolve(addr::SurfaceMapVtable)
+			|| !Rd(self + off::kSmMarkers, begin) || !Rd(self + off::kSmMarkersEnd, end)
+			|| !Rd(self + off::kSmMarkersCapacity, capacity) || end < begin || capacity < end
+			|| (end - begin) % 0x80 || (end - begin) / 0x80 > 4096 || (capacity - begin) / 0x80 > 8192) {
+			RS_VERBOSE_LOG("POI marker snapshot: state=%p rejected owner/vector layout generation=%d", state, generation); return;
+		}
+		const size_t count = (end - begin) / 0x80;
+		RS_VERBOSE_LOG("POI marker snapshot: reopened=%d state=%p records=%zu inspected=%zu generation=%d source=SurfaceMapState+8B8; markers contain local XYZ, no verified angular fields", reopened, state, count, std::min<size_t>(count, 64), generation);
+		const auto player = GetPlayer();
+		const bool playerIdentity = player && GuardedFormLookup(0x14) == player;
+		static int previousPlayerIdentity = -1;
+		if (previousPlayerIdentity != int(playerIdentity) || reopened) {
+			RS_VERBOSE_LOG("POI identity check: playerLookupMatchesValidatedPlayer=%d generation=%d; each handle also checks reference RTTI base and numeric form lookup", playerIdentity, generation);
+			previousPlayerIdentity = int(playerIdentity);
+		}
+		LogReferenceAngleSample("player", player, 0);
+		for (size_t i = 0; i < std::min<size_t>(count, 64); ++i) {
+			struct MarkerBytes { unsigned char data[0x80]; } snapshot{};
+			if (!Rd(begin + i * 0x80, snapshot)) continue;
+			const auto& raw = snapshot.data;
+			float xyz[3]; std::uint32_t handle = 0;
+			std::uintptr_t text[3]{}, idsBegin = 0, idsEnd = 0;
+			std::memcpy(xyz, raw, sizeof(xyz)); std::memcpy(&handle, raw + 0x40, 4);
+			std::memcpy(text, raw + 0x28, sizeof(text)); std::memcpy(&idsBegin, raw + 0x48, 8); std::memcpy(&idsEnd, raw + 0x50, 8);
+			std::uint64_t hash = 14695981039346656037ull;
+			for (unsigned char value : raw) { hash ^= value; hash *= 1099511628211ull; }
+			const std::uint64_t key = (std::uint64_t(handle) << 32) | i;
+			auto old = seen.find(key);
+			if (!reopened && old != seen.end() && old->second == hash) continue;
+			seen[key] = hash;
+			RS_VERBOSE_LOG("POI marker: index=%zu handle=%08X xyz=(%.3f,%.3f,%.3f) name28='%s' name30='%s' name38='%s' kind=%u flags64-6D=%02X,%02X,%02X,%02X,%02X,%02X,%02X,%02X,%02X,%02X generation=%d", i, handle, xyz[0], xyz[1], xyz[2], PoolString(text[0]).c_str(), PoolString(text[1]).c_str(), PoolString(text[2]).c_str(), unsigned(raw[0x60]) | (unsigned(raw[0x61]) << 8), raw[0x64], raw[0x65], raw[0x66], raw[0x67], raw[0x68], raw[0x69], raw[0x6A], raw[0x6B], raw[0x6C], raw[0x6D], generation);
+			LogMarkerHandleReference(handle, xyz);
+			if (!verbose) { // functional calibration is a bounded one-time pass, not ongoing probe logging
+				std::lock_guard lock(g_coordinateLock);
+				if (g_coordinateCalibration.checks > 0) break;
+				continue;
+			}
+			if (idsEnd < idsBegin || (idsEnd - idsBegin) % 4 || (idsEnd - idsBegin) / 4 > 128) continue;
+			for (size_t j = 0; j < std::min<size_t>((idsEnd - idsBegin) / 4, 4); ++j) {
+				std::uint32_t formId = 0; if (!Rd(idsBegin + j * 4, formId)) continue;
+				const auto form = GuardedFormLookup(formId); char type[128]{}; std::uint32_t actual = 0;
+				const bool valid = form && Rd(form + off::kFormId, actual) && actual == formId && addr::RttiNameOf(form, type, sizeof(type));
+				RS_VERBOSE_LOG("POI marker linked form: handle=%08X id=%08X resolved=%d RTTI='%s' generation=%d", handle, formId, valid, type, generation);
+				if (valid && std::strcmp(type, ".?AVTESObjectREFR@@") == 0) LogReferenceAngleSample("marker-associated-reference", form, handle);
+			}
+		}
+	}
+
 	void InitWithSFSE(const void* sfse, bool registerTask)
 	{
 		g_base = reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr));
@@ -721,7 +1345,8 @@ namespace rs
 	{
 		std::lock_guard lk(g_mapLock);
 		g_fine.Clear(); g_coarse.Clear();
-		g_reg.clear(); g_regByForm.clear(); g_regByPtr.clear();
+		g_biomes.clear(); g_biomeCells.clear(); g_biomeRetry.clear(); g_playerBiome.clear(); g_biomeReady = false; g_biomeCheck = g_biomeReport = 0;
+			g_reg.clear(); g_regByForm.clear(); g_regByPtr.clear();
 		g_mapPlanet = 0;
 	}
 
@@ -804,6 +1429,7 @@ namespace rs
 	{
 		out = MapView{};
 		std::lock_guard lk(g_mapLock);
+		ApplyPaletteChange();
 		if (!g_ctx.valid || !g_mapPlanet) return;
 		float px = 0, py = 0, yaw = 0;
 		Rd(g_ctx.player + off::kRefLocationX, px); Rd(g_ctx.player + off::kRefLocationX + 4, py);
@@ -811,6 +1437,7 @@ namespace rs
 		if (!std::isfinite(yaw) || std::fabs(yaw) > 7.f) yaw = 0.f;
 		out.valid = true;
 		out.heading = yaw;
+		out.playerBiome = g_playerBiome;
 		out.filter = g_filter;
 		out.scanning = g_coarse.idx < g_coarse.offsets.size() || g_fine.idx < g_fine.offsets.size();
 		if (g_filter >= 0 && g_filter < static_cast<int>(g_reg.size())) out.filterName = g_reg[g_filter].name;
@@ -862,6 +1489,18 @@ namespace rs
 		if (wantCells) {
 			emit(g_coarse, coarseOnly ? nullptr : &g_fine);
 			if (!coarseOnly) emit(g_fine, nullptr);
+		}
+
+		// Biome membership is sampled once per native 100m grid cell in the existing resource pass.
+		if (wantCells && BiomeOverlayEnabled()) {
+			for (const auto& [key, id] : g_biomeCells) {
+				const float wx = static_cast<int>(key >> 32) * 100.f;
+				const float wy = static_cast<int>(static_cast<std::uint32_t>(key)) * 100.f;
+				if (wx > mx + half || wx + 100.f < mx - half || wy > my + half || wy + 100.f < my - half) continue;
+				if (clip && (wx + 100.f < clip[0] || wx > clip[2] || wy + 100.f < clip[1] || wy > clip[3])) continue;
+				const auto entry = g_biomes.find(id);
+				if (entry != g_biomes.end()) out.biomeCells.push_back({ wx - mx, wy - my, 100.f, entry->second.color });
+			}
 		}
 
 		// legend: nearest known cell for each resource; recomputed at most every 2 s, and only if a cell changed or the player moved

@@ -14,6 +14,8 @@
 #include <dxgi1_4.h>
 #include <atomic>
 #include <fstream>
+#include <iomanip>
+#include <limits>
 #include <string>
 #include <thread>
 #include <vector>
@@ -76,14 +78,15 @@ namespace rs
 		float    g_zoomMini = 100.f;          // half-width of the mini map in metres (zoom keys)
 		bool     g_smEnabled = true;          // draw resources over the in-game Surface Map
 		bool     g_smActive = false;          // surface map open (and the overlay on) this frame
+		bool g_mapCoordinates = false, g_coordinateDMS = false;
 		Snapshot g_snap;
 
 		// ---- settings: which views are open, remembered in Documents\My Games\Starfield\SFSE\OutpostResourceMap\settings.ini
 		// so they come back after a restart and after a hot reload. Written only when something changed; a missing or damaged file means defaults.
-		struct Settings { bool panel = false, mini = false, surface = true; float zoom = 100.f; float miniInner = -1.f, miniOuter = 250.f, overlayInner = -1.f, overlayOuter = 250.f; bool verbose = false, gameColors = false; };
+		struct Settings { bool panel = false, mini = false, surface = true; float zoom = 100.f; float miniInner = -1.f, miniOuter = 250.f, overlayInner = -1.f, overlayOuter = 250.f; bool verbose = false, gameColors = false, mapCoordinates = false, coordinateDMS = false, biome = false; };
 		Settings g_savedSettings;
 		float g_miniInner = -1.f, g_miniOuter = 250.f, g_overlayInner = -1.f, g_overlayOuter = 250.f;
-		Settings CurrentSettings() { return { g_panelOn, g_miniVisible, g_smEnabled, g_zoomMini, g_miniInner, g_miniOuter, g_overlayInner, g_overlayOuter, VerboseLogsEnabled(), UseGameResourceColors() }; }
+		Settings CurrentSettings() { return { g_panelOn, g_miniVisible, g_smEnabled, g_zoomMini, g_miniInner, g_miniOuter, g_overlayInner, g_overlayOuter, VerboseLogsEnabled(), UseGameResourceColors(), g_mapCoordinates, g_coordinateDMS, BiomeOverlayEnabled() }; }
 		std::filesystem::path SettingsPath() { return DataDir() / L"settings.ini"; }
 
 		// Reject malformed/non-finite numbers; invalid settings retain their current default/value.
@@ -135,9 +138,23 @@ namespace rs
 			}
 		}
 
+		bool WriteSettings(const Settings& s)
+		{
+			std::ofstream f(SettingsPath(), std::ios::trunc);
+			if (!f) return false;
+			f << std::setprecision(std::numeric_limits<float>::max_digits10);
+			f << "panel=" << s.panel << "\nminiMap=" << s.mini << "\nsurfaceMap=" << s.surface << "\nminiMapZoom=" << s.zoom << "\n"
+				<< "miniMapInnerRing=" << s.miniInner << "\nminiMapOuterRing=" << s.miniOuter
+				<< "\noverlayInnerRing=" << s.overlayInner << "\noverlayOuterRing=" << s.overlayOuter << "\nVerboseLogs=" << s.verbose << "\nUseGameResourceColors=" << s.gameColors << "\nmapCoordinates=" << s.mapCoordinates << "\nbiomeOverlay=" << s.biome << "\ncoordinateFormat=" << (s.coordinateDMS ? "dms" : "radians") << "\n";
+			return static_cast<bool>(f);
+		}
+
 		void LoadSettings()
 		{
+			std::error_code settingsError;
+			const bool missing = !std::filesystem::exists(SettingsPath(), settingsError) && !settingsError;
 			SetUseGameResourceColors(false);
+			SetBiomeOverlay(false);
 			SetVerboseLogs(false); // Missing/invalid VerboseLogs always defaults to off.
 			std::ifstream f(SettingsPath());
 			std::string line;
@@ -149,6 +166,9 @@ namespace rs
 				if (key == "panel") g_panelOn = on;
 				else if (key == "miniMap") g_miniVisible = on;
 				else if (key == "surfaceMap") g_smEnabled = on;
+				else if (key == "coordinateFormat") { if (val == "radians") g_coordinateDMS = false; else if (val == "dms") g_coordinateDMS = true; }
+				else if (key == "mapCoordinates") { float v; if (ParseSettingNumber(val, v) && (v == 0.f || v == 1.f)) g_mapCoordinates = v == 1.f; }
+				else if (key == "biomeOverlay") { float v; if (ParseSettingNumber(val, v) && (v == 0.f || v == 1.f)) SetBiomeOverlay(v == 1.f); }
 				else if (key == "UseGameResourceColors") { float v; if (ParseSettingNumber(val, v) && (v == 0.f || v == 1.f)) SetUseGameResourceColors(v == 1.f); }
 				else if (key == "VerboseLogs") { float v; if (ParseSettingNumber(val, v) && (v == 0.f || v == 1.f)) SetVerboseLogs(v == 1.f); }
 				else if (key == "miniMapZoom") { float z; if (ParseSettingNumber(val, z) && z >= 60.f && z <= 600.f) g_zoomMini = z; }
@@ -159,8 +179,21 @@ namespace rs
 					if (radius && ParseSettingNumber(val, r) && (r == -1.f || r > 0.f)) *radius = r;
 				}
 			}
+			SetCoordinateDisplayEnabled(g_mapCoordinates);
 			g_savedSettings = CurrentSettings();
+			if (missing && !WriteSettings(g_savedSettings)) Log("settings: could not create defaults");
 			Log("logging: VerboseLogs=%d", VerboseLogsEnabled());
+		}
+
+		void FormatGeoAngle(char* out, size_t size, double radians, bool latitude)
+		{
+			if (!g_coordinateDMS) { snprintf(out, size, "%.6f", radians); return; }
+			constexpr double pi = 3.1415926535897932384626433832795;
+			const long long ticks = std::llround(std::fabs(radians) * (180.0/pi) * 360000.0);
+			const long long degrees = ticks / 360000, minutes = (ticks / 6000) % 60;
+			const double seconds = (ticks % 6000) / 100.0;
+			const char hemisphere = latitude ? (std::signbit(radians) ? 'S' : 'N') : (std::signbit(radians) ? 'W' : 'E');
+			snprintf(out, size, "%lldd %02lld' %05.2f\" %c", degrees, minutes, seconds, hemisphere);
 		}
 
 		void SaveSettingsIfChanged()
@@ -169,13 +202,8 @@ namespace rs
 			if (s.panel == g_savedSettings.panel && s.mini == g_savedSettings.mini && s.surface == g_savedSettings.surface
 			&& std::fabs(s.zoom - g_savedSettings.zoom) < 0.01f
 			&& s.miniInner == g_savedSettings.miniInner && s.miniOuter == g_savedSettings.miniOuter
-			&& s.overlayInner == g_savedSettings.overlayInner && s.overlayOuter == g_savedSettings.overlayOuter && s.verbose == g_savedSettings.verbose && s.gameColors == g_savedSettings.gameColors) return;
-			std::ofstream f(SettingsPath(), std::ios::trunc);
-			if (!f) return;
-			f << "panel=" << s.panel << "\nminiMap=" << s.mini << "\nsurfaceMap=" << s.surface << "\nminiMapZoom=" << s.zoom << "\n"
-				<< "miniMapInnerRing=" << s.miniInner << "\nminiMapOuterRing=" << s.miniOuter
-				<< "\noverlayInnerRing=" << s.overlayInner << "\noverlayOuterRing=" << s.overlayOuter << "\nVerboseLogs=" << s.verbose << "\nUseGameResourceColors=" << s.gameColors << "\n";
-			if (f) g_savedSettings = s;
+			&& s.overlayInner == g_savedSettings.overlayInner && s.overlayOuter == g_savedSettings.overlayOuter && s.verbose == g_savedSettings.verbose && s.gameColors == g_savedSettings.gameColors && s.mapCoordinates == g_savedSettings.mapCoordinates && s.coordinateDMS == g_savedSettings.coordinateDMS && s.biome == g_savedSettings.biome) return;
+			if (WriteSettings(s)) g_savedSettings = s;
 		}
 
 		void SrvAlloc(ImGui_ImplDX12_InitInfo* info, D3D12_CPU_DESCRIPTOR_HANDLE* cpu, D3D12_GPU_DESCRIPTOR_HANDLE* gpu)
@@ -303,7 +331,7 @@ namespace rs
 		void InputThread()
 		{
 			const Keys& k = GetKeys();
-			const int keys[] = { k.panel, k.miniMap, k.zoomIn, k.zoomOut, k.cycle };
+			const int keys[] = { k.panel, k.miniMap, k.zoomIn, k.zoomOut, k.cycle, k.coordinates, k.palette, k.biome };
 			bool prev[256] = {};
 			while (!g_inputStop.load()) {
 				Sleep(4);
@@ -335,6 +363,9 @@ namespace rs
 			std::string s = "Surface map resources ON";
 			if (k.panel > 0) s += "   " + KeyName(k.panel) + " off";
 			if (k.cycle > 0) s += "   " + KeyName(k.cycle) + " to cycle resources";
+			if (k.coordinates > 0) s += "   " + KeyName(k.coordinates) + " lat/lon";
+			if (k.biome > 0) s += "   " + KeyName(k.biome) + (BiomeOverlayEnabled() ? " biome ON" : " biome OFF");
+			if (k.palette > 0) s += "   " + KeyName(k.palette) + " colors";
 			return s;
 		}
 
@@ -365,15 +396,23 @@ namespace rs
 			if (!addr::ReadPtr(s_ui + 0x430, cnt) || !addr::ReadPtr(s_ui + 0x438, data)) return;   // menuArray: element count, then the element pointer
 			const unsigned n = static_cast<unsigned>(cnt & 0xFFFFFFFFu);
 			if (n > 32 || !data) return;
-			bool game = false, map = false;
+			bool game = false, map = false, scanner = false;
+			std::uintptr_t scannerMenu = 0;
 			std::string blockers;   // the menus that count as a prompt over the map (logged when they change, for bug reports)
 			for (unsigned i = 0; i < n; ++i) {
 				std::uintptr_t m = 0; char nm[96];
 				if (!addr::ReadPtr(data + 8ull * i, m) || !m) continue;
 				addr::RttiNameOf(m, nm, sizeof(nm));
+				if (std::strcmp(nm, ".?AVMonocleMenu@@") == 0) { scanner = true; scannerMenu = m; }
 				if (NameIn(nm, { ".?AVHUDMenu@@", ".?AVHUDMessagesMenu@@", ".?AVMonocleMenu@@" })) continue;
 				game = true;
 				if (!NameIn(nm, { ".?AVStarMapMenu@StarMap@@", ".?AVCursorMenu@@" })) { map = true; blockers += nm; blockers += ' '; }
+			}
+			static bool scannerSeen = false, lastScanner = false;
+			if (!scannerSeen || scanner != lastScanner) {
+				ObserveHandscanner(scanner);
+				RS_VERBOSE_LOG("handscanner menu: observed=%s menu=%p via validated menu-array poll (50ms), not native scan event", scanner ? "open" : "closed", reinterpret_cast<void*>(scannerMenu));
+				scannerSeen = true; lastScanner = scanner;
 			}
 			static std::string s_lastBlockers;
 			if (blockers != s_lastBlockers) { s_lastBlockers = blockers; RS_VERBOSE_LOG("menus: over the map: %s", blockers.empty() ? "(none)" : blockers.c_str()); }
@@ -465,6 +504,9 @@ namespace rs
 			const float sn = std::sin(s_heading), cs = std::cos(s_heading);
 			// world offset (east dx, north dy) -> screen, with the facing direction up
 			auto toScreen = [&](float dx, float dy) { return ImVec2(c.x + (dx * cs - dy * sn) * ppm, c.y - (dx * sn + dy * cs) * ppm); };
+			for (const auto& cell : mv.biomeCells) {
+				dl->AddQuadFilled(toScreen(cell.x, cell.y), toScreen(cell.x + cell.size, cell.y), toScreen(cell.x + cell.size, cell.y + cell.size), toScreen(cell.x, cell.y + cell.size), cell.color);
+			}
 			for (auto& cell : mv.cells) {
 				const float s = cell.size + 0.6f / ppm;
 				dl->AddQuadFilled(toScreen(cell.x, cell.y), toScreen(cell.x + s, cell.y), toScreen(cell.x + s, cell.y + s), toScreen(cell.x, cell.y + s),
@@ -508,6 +550,7 @@ namespace rs
 			}
 			if (playerXYZValid) ImGui::TextDisabled("Player Cell XYZ: %.1f, %.1f, %.1f m", playerXYZ[0], playerXYZ[1], playerXYZ[2]);
 			else ImGui::TextDisabled("Player Cell XYZ: unavailable");
+			ImGui::TextDisabled("Biome: %s", mv.playerBiome.empty() ? "unavailable" : mv.playerBiome.c_str());
 			ImGui::EndGroup();
 			ImGui::SameLine();
 			ImGui::BeginGroup();
@@ -671,6 +714,8 @@ namespace rs
 			ImDrawList* dl = ImGui::GetBackgroundDrawList();
 			if (mv.valid) { // Only resource quads depend on scan availability.
 			if (rebuild) {
+				// Draw cached biome coverage underneath the resource quads; same terrain/visibility path.
+				mv.cells.insert(mv.cells.begin(), mv.biomeCells.begin(), mv.biomeCells.end());
 				// keep clear of the game's own UI: info panel (left), side tab, bottom prompts
 				const float uiX = W * 0.25f, uiY0 = H * 0.04f, uiY1 = H * 0.70f, uiY2 = H * 0.90f;
 				// Neighbouring squares of one color in the same row are joined into one wider quad (up to 8 cells, ends at their own heights) while the squares are only a few pixels wide;
@@ -702,7 +747,7 @@ namespace rs
 					if ((mid.x < uiX && mid.y > uiY0 && mid.y < uiY1) || mid.y > uiY2) return;
 					SmQuad q;
 					if (!pr.Project(wx0, wy, run.z0, q.p[0]) || !pr.Project(wx1, wy, run.z1, q.p[1]) || !pr.Project(wx1, wy + run.s, run.z1, q.p[2]) || !pr.Project(wx0, wy + run.s, run.z0, q.p[3])) return;
-					q.col = (run.color & 0x00FFFFFF) | 0xAA000000;
+					q.col = (run.color & 0x00FFFFFF) | ((run.color >> 24) == 0x40 ? 0x40000000 : 0xAA000000);
 					s_quads.push_back(q);
 				};
 				for (const auto& c : mv.cells) {
@@ -721,7 +766,7 @@ namespace rs
 								if ((mid.x < uiX && mid.y > uiY0 && mid.y < uiY1) || mid.y > uiY2) continue;
 								SmQuad q;
 								if (!pr.Project(qx, qy, qz, q.p[0]) || !pr.Project(qx + s, qy, qz, q.p[1]) || !pr.Project(qx + s, qy + s, qz, q.p[2]) || !pr.Project(qx, qy + s, qz, q.p[3])) continue;
-								q.col = (c.color & 0x00FFFFFF) | 0xAA000000;
+								q.col = (c.color & 0x00FFFFFF) | ((c.color >> 24) == 0x40 ? 0x40000000 : 0xAA000000);
 							s_quads.push_back(q);
 						}
 							continue;
@@ -857,7 +902,7 @@ namespace rs
 				float known = 0.f;
 				GetAreaSummary(bx, by, GetRadius(), area, known);
 				float y2 = yy + 10.f;
-				dl->AddRectFilled(ImVec2(lx - 10, y2 - 6.f), ImVec2(W - 20, y2 + 68.f + std::max<size_t>(1, area.size()) * 20.f), IM_COL32(10, 12, 16, 200), 4.f);
+				dl->AddRectFilled(ImVec2(lx - 10, y2 - 6.f), ImVec2(W - 20, y2 + 68.f + (g_mapCoordinates ? 100.f : 0.f) + std::max<size_t>(1, area.size()) * 20.f), IM_COL32(10, 12, 16, 200), 4.f);
 				char hd[96];
 				snprintf(hd, sizeof(hd), "Build at the +%s", known < 0.95f ? "  scanning..." : "");
 				dl->AddText(ImVec2(lx, y2), IM_COL32(255, 255, 255, 230), hd);
@@ -870,8 +915,16 @@ namespace rs
 				if (!coordinateSampled || generation != coordinateGeneration || tickNow - coordinateTick >= 1000 || tickNow - coordinateFrame >= 500) {
 					coordinateTick = tickNow; coordinateGeneration = generation; coordinateSampled = true;
 					snprintf(selectedXY, sizeof(selectedXY), "Cell XY: %.1f, %.1f m", bx, by);
-					float z = 0;
+					float z = NAN;
 					if (TerrainHeightRobust(bx, by, &z)) snprintf(selectedZ, sizeof(selectedZ), "Cell Ground Z: %.1f m", z);
+					else snprintf(selectedZ, sizeof(selectedZ), "Cell Ground Z: unavailable");
+					if (g_mapCoordinates || VerboseLogsEnabled()) RequestMapCoordinates(bx, by, z);
+				}
+				CoordinateEstimate playerEstimate, pointEstimate;
+				GetCoordinateEstimates(playerEstimate, pointEstimate);
+				if (g_mapCoordinates && pointEstimate.valid) { // keep selected XYZ and its angular estimate paired
+					snprintf(selectedXY, sizeof(selectedXY), "Cell XY: %.1f, %.1f m", pointEstimate.xyz[0], pointEstimate.xyz[1]);
+					if (std::isfinite(pointEstimate.xyz[2])) snprintf(selectedZ, sizeof(selectedZ), "Cell Ground Z: %.1f m", pointEstimate.xyz[2]);
 					else snprintf(selectedZ, sizeof(selectedZ), "Cell Ground Z: unavailable");
 				}
 				coordinateFrame = tickNow;
@@ -879,6 +932,18 @@ namespace rs
 				y2 += 20.f;
 				dl->AddText(ImVec2(lx, y2), IM_COL32(210, 210, 210, 230), selectedZ);
 				y2 += 20.f;
+				if (g_mapCoordinates) {
+					auto drawEstimate = [&](const char* role, const CoordinateEstimate& value) {
+						char lat[64] = "unavailable", lon[64] = "unavailable", line[112];
+						if (value.valid) { FormatGeoAngle(lat, sizeof(lat), value.latitude, true); FormatGeoAngle(lon, sizeof(lon), value.longitude, false); }
+						snprintf(line, sizeof(line), "%s Lat(Y): %s", role, lat);
+						dl->AddText(ImVec2(lx, y2), IM_COL32(210, 210, 210, 230), line); y2 += 20.f;
+						snprintf(line, sizeof(line), "       Lon(X): %s", lon);
+						dl->AddText(ImVec2(lx, y2), IM_COL32(210, 210, 210, 230), line); y2 += 20.f;
+					};
+					drawEstimate("Player", playerEstimate); drawEstimate("Point", pointEstimate);
+					dl->AddText(ImVec2(lx, y2), IM_COL32(175, 175, 175, 230), g_coordinateDMS ? "Estimated DMS (1s samples)" : "Estimated radians (1s samples)"); y2 += 20.f;
+				}
 				if (area.empty()) dl->AddText(ImVec2(lx, y2), IM_COL32(200, 200, 200, 220), "no resources found");
 				for (auto& e3 : area) {
 					dl->AddRectFilled(ImVec2(lx, y2 + 2), ImVec2(lx + 12, y2 + 14), e3.color);
@@ -888,7 +953,11 @@ namespace rs
 					y2 += 20.f;
 				}
 			}
-			char info[128];
+			if (!mv.playerBiome.empty()) {
+				const std::string label = "Player biome: " + mv.playerBiome;
+				dl->AddText(ImVec2(W * 0.72f, H * 0.88f), IM_COL32(235, 235, 235, 235), label.c_str());
+			}
+			char info[256];
 			snprintf(info, sizeof(info), "%s", SurfaceHint().c_str());
 			{
 				const ImVec2 ts = ImGui::CalcTextSize(info);
@@ -969,11 +1038,14 @@ namespace rs
 					EnsureInputThread();
 						const Keys& k = GetKeys();
 						int hits[256] = {};   // key presses since the last frame; several actions may share one key
-						for (int vk : { k.panel, k.miniMap, k.zoomIn, k.zoomOut, k.cycle }) if (vk > 0 && vk <= 255) hits[vk] = g_press[vk].exchange(0);
+						for (int vk : { k.panel, k.miniMap, k.zoomIn, k.zoomOut, k.cycle, k.coordinates, k.palette, k.biome }) if (vk > 0 && vk <= 255) hits[vk] = g_press[vk].exchange(0);
 						auto hit = [&](int vk) { return vk > 0 && vk <= 255 ? hits[vk] : 0; };
 						const bool smOpenNow = SurfaceMapOpen();
 						if (hit(k.panel) & 1) { if (smOpenNow) g_smEnabled = !g_smEnabled; else g_panelOn = !g_panelOn; }   // the panel key switches the squares on the Surface Map while it is open
 						if (hit(k.miniMap) & 1) g_miniVisible = !g_miniVisible;
+						if (hit(k.biome) & 1) SetBiomeOverlay(!BiomeOverlayEnabled());
+						if (smOpenNow && (hit(k.coordinates) & 1)) { g_mapCoordinates = !g_mapCoordinates; SetCoordinateDisplayEnabled(g_mapCoordinates); }
+						if (hit(k.palette) & 1) SetUseGameResourceColors(!UseGameResourceColors());
 					const bool needRender = g_panelOn || g_miniVisible || (g_smEnabled && smOpenNow);
 					if (!needRender || (!g_smEnabled && smOpenNow)) {
 						// nothing to show (also: Surface Map open with its overlay toggled off): no drawing, no scanning, no depth readback

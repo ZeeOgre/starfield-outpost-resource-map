@@ -124,6 +124,13 @@ namespace rs::addr
 		if (g_haveLib && id < g_offsets.size()) rva = g_offsets[id];
 		// This new mapping is independently verified only for 1.16.244. Never reuse a format-2 ID.
 		if (id == LookupForm && (g_major != 1 || g_minor != 16 || g_build != 244 || rva != 0x5DE3B0)) return 0;
+		if (id == BiomeAtCell && (g_major != 1 || g_minor != 16 || g_build != 244 || rva != 0x78EFA0)) return 0;
+		if (id == ReferencePlanetAngles && (g_major != 1 || g_minor != 16 || g_build != 244 || rva != 0x910690)) return 0;
+		if (id == PointSurfaceAngles && (g_major != 1 || g_minor != 16 || g_build != 244 || rva != 0x78D1F0)) return 0;
+		if (id == ResolveReferenceHandle && (g_major != 1 || g_minor != 16 || g_build != 244 || rva != 0x2B6860)) return 0;
+		if (id == ReleaseReference && (g_major != 1 || g_minor != 16 || g_build != 244 || rva != 0x384600)) return 0;
+		if (id == GridSurfaceCoordinate && (g_major != 1 || g_minor != 16 || g_build != 244 || rva != 0x78D660)) return 0;
+		if (id == SurfaceCoordinateAngles && (g_major != 1 || g_minor != 16 || g_build != 244 || rva != 0x2332410)) return 0;
 		if (!rva || rva >= g_imageSize) return 0;
 		return g_base + rva;
 	}
@@ -188,7 +195,7 @@ namespace rs::addr
 	{
 		struct E { Id id; const char* name; };
 		static const E list[] = {
-			{ LookupForm, "TESForm::GetFormByNumericID" }, { QueryAt, "queryAt" }, { GetPlanet, "getPlanet" }, { Free, "free" }, { SurfaceMapUpdate, "SurfaceMapState::Update" },
+			{ GridSurfaceCoordinate, "gridSurfaceCoordinate" }, { SurfaceCoordinateAngles, "surfaceCoordinateAngles" }, { ResolveReferenceHandle, "resolveReferenceHandle" }, { ReleaseReference, "releaseOwnedReference" }, { ReferencePlanetAngles, "referencePlanetAngles" }, { PointSurfaceAngles, "pointSurfaceAngles(100m)" }, { BiomeAtCell, "biomeAtExteriorGrid" }, { LookupForm, "TESForm::GetFormByNumericID" }, { QueryAt, "queryAt" }, { GetPlanet, "getPlanet" }, { Free, "free" }, { SurfaceMapUpdate, "SurfaceMapState::Update" },
 			{ GlobalG, "world global G" }, { BoundsObject, "surface map bounds object" }, { BoundsK, "bounds K" }, { BoundsMargin, "bounds margin" },
 			{ PlayerVtable, "PlayerCharacter vtable" }, { SurfaceMapVtable, "SurfaceMapState vtable" }, { PlayerPointer, "player pointer global" }, { PlayerCamera, "PlayerCamera singleton" }, { UiGlobal, "UI object global" },
 		};

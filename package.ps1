@@ -23,13 +23,14 @@ if (-not (Test-Path build\Release\OutpostResourceMap.dll)) { throw "Build failed
 
 $stage = "dist\pkg"
 if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
-New-Item -ItemType Directory "$stage\Data\SFSE\Plugins", "$stage\Licenses" | Out-Null
+New-Item -ItemType Directory "$stage\Data\SFSE\Plugins", "$stage\Licenses", "$stage\Examples" | Out-Null
 Copy-Item build\Release\OutpostResourceMap.dll "$stage\Data\SFSE\Plugins\"
 Copy-Item "$Deps\imgui\LICENSE.txt"   "$stage\Licenses\ImGui-LICENSE.txt"
 Copy-Item "$Deps\minhook\LICENSE.txt" "$stage\Licenses\MinHook-LICENSE.txt"
 Copy-Item release\README.txt "$stage\README.txt"
+Copy-Item release\settings.ini, release\controls.ini "$stage\Examples\"
 
 $zip = "dist\OutpostResourceMap-$Version.zip"
 if (Test-Path $zip) { Remove-Item $zip }
-Compress-Archive -Path "$stage\Data", "$stage\Licenses", "$stage\README.txt" -DestinationPath $zip
+Compress-Archive -Path "$stage\Data", "$stage\Licenses", "$stage\Examples", "$stage\README.txt" -DestinationPath $zip
 Write-Host "Created $zip"

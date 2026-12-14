@@ -10,6 +10,13 @@ namespace rs::addr
 {
 	enum Id : std::uint32_t
 	{
+		GridSurfaceCoordinate = 51765, // 1.16.244 RVA 78D660: G, surface output, context, int32 XY
+		SurfaceCoordinateAngles = 124762, // 1.16.244 RVA 2332410: double[2] output, surface coordinate
+		ResolveReferenceHandle = 35643, // 1.16.244 RVA 2B6860: bool(const uint32*, owned-reference*)
+		ReleaseReference = 38742, // 1.16.244 RVA 384600: release retained handle-reference object
+		ReferencePlanetAngles = 56990, // 1.16.244 RVA 910690: planet/angle outputs, reference, optional cell
+		PointSurfaceAngles = 51760, // 1.16.244 RVA 78D1F0: G, double[2] output, XYZ; floors to 100m grid
+		BiomeAtCell      = 51773,    // verified 1.16.244 RVA 0x78EFA0: uint32(G*, const int32[2]*)
 		LookupForm       = 47401,    // format 5: SFSE 0.2.21 GetFormByNumericID, 1.16.244 RVA 0x5DE3B0
 		QueryAt          = 51930,    // resource lookup: queryAt(mgr, pos, out)
 		GetPlanet        = 52188,    // getPlanet(ref, planetId*, other*)
