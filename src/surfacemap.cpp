@@ -1,9 +1,10 @@
 // Access to the game's Surface Map (StarMap::SurfaceMapState): its camera, projection matrix and terrain bounds.
-// Functions and globals are resolved through the Address Library / RTTI (addr.h); only structure offsets are fixed (see docs/NOTES.md).
+// Functions and globals are resolved through the Address Library / RTTI (addr.h); only structure offsets are fixed (see .ai/NOTES.md).
 #include "surfacemap.h"
 #include "log.h"
 #include "addr.h"
 #include "offsets.h"
+#include "menuui.h"
 #include "inflight.h"
 #include "MinHook.h"
 
@@ -30,6 +31,7 @@ namespace rs
 			if (g_stopping) { g_origUpdate(self, a2, dt); return; }
 			g_state.store(self, std::memory_order_relaxed);
 			g_stateTick.store(GetTickCount(), std::memory_order_relaxed);
+			MenuUiMapFrame();
 			g_origUpdate(self, a2, dt);
 		}
 
