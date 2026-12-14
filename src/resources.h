@@ -11,7 +11,7 @@ namespace rs
 	bool BiomeOverlayEnabled();
 	// UI menu observation only; requests a guarded game-thread diagnostic snapshot.
 	void ObserveHandscanner(bool open);
-	// Verbose-only snapshot after the existing native SurfaceMapState update; no new detour.
+	// Bounded coordinate calibration and optional diagnostics after the existing update; no new detour.
 	void LogSurfaceMapMarkers(void* state);
 	struct CoordinateEstimate {
 		bool valid = false;
