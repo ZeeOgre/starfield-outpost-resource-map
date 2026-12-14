@@ -199,6 +199,7 @@ namespace rs
 		DWORD                      g_lastCaptureTrace = 0, g_lastPendingLog = 0;
 		unsigned                   g_pendingEpoch = 0;
 		DWORD                      g_lastSubmit = 0;
+		DWORD                      g_setupRetryAt = 0;   // after a failed setup of the copy objects, no new attempt (or log line) before this tick
 		DWORD                      g_sinceOpen = 0;             // ms since the Surface Map was opened (see DepthTick)
 		D3D12_PLACED_SUBRESOURCE_FOOTPRINT g_pfp{};
 		UINT                       g_prows = 0;
@@ -338,7 +339,7 @@ namespace rs
 			}
 			{
 				std::lock_guard g(g_selMu);
-				if (j.outputEpoch != g_outputEpoch.load()) return;
+				if (j.outputEpoch != g_outputEpoch.load()) { for (int idx : touched) { sum[idx] = 0.f; cnt[idx] = 0; } return; }   // abandoned: the accumulators must be clean for the next job
 				if (g_sel != j.cand) { g_sel = j.cand; Log("depth height: using the %dx%d depth buffer (ground %.0f%% of it)", w, h, nzfrac * 100.0); }
 			}
 			const bool verbose = VerboseLogsEnabled();
@@ -368,8 +369,9 @@ namespace rs
 
 			{   // keep this capture for visibility tests (hidden behind the terrain or not); the pixel data is handed over, not copied
 				{ std::lock_guard g(g_viewMu);
-					if (already && !newCells && !changedCells && g_view && g_view->w == w && g_view->h == h && std::memcmp(g_view->M, M, sizeof(g_view->M)) == 0) {
-						RS_VERBOSE_LOG("depth publication: unchanged camera and terrain (<=5cm); retain view, no depth-driven rebuild");
+					if (already && !newCells && !changedCells && g_view && g_view->w == w && g_view->h == h && std::memcmp(g_view->M, M, sizeof(g_view->M)) == 0
+						&& std::memcmp(g_view->d.data(), j.d.data(), j.d.size() * sizeof(float)) == 0) {   // the pixels must match too: 8 m averages can hide coverage changes
+						RS_VERBOSE_LOG("depth publication: unchanged camera, terrain and pixels; retain view, no depth-driven rebuild");
 						return;
 					}
 				}
@@ -621,6 +623,7 @@ namespace rs
 		// 2. submit the next copy - only when the view changed (or every 3 s, to catch late-loading terrain)
 		const DWORD now = GetTickCount();
 		if (g_pending) return;
+		if (static_cast<LONG>(now - g_setupRetryAt) < 0) return;
 		const bool moved = !g_haveLastCam || std::fabs(cam.tx - g_lastCam.tx) > 0.05f || std::fabs(cam.ty - g_lastCam.ty) > 0.05f || std::fabs(cam.dist - g_lastCam.dist) > 0.05f
 			|| std::fabs(cam.px - g_lastCam.px) > 0.05f || std::fabs(cam.py - g_lastCam.py) > 0.05f || std::fabs(cam.pz - g_lastCam.pz) > 0.05f;
 		// until a depth buffer has been accepted, keep trying candidates quickly: nothing can be drawn before the first heights exist
@@ -700,7 +703,7 @@ namespace rs
 		UINT rows = 0; UINT64 rowSize = 0, total = 0;
 		dev->GetCopyableFootprints(&d, 0, 1, 0, &fp, &rows, &rowSize, &total);
 		fp.Footprint.Format = DXGI_FORMAT_R32_FLOAT;   // depth plane of a depth+stencil texture
-		if (!EnsureObjects(dev, total)) { pick->Release(); return; }
+		if (!EnsureObjects(dev, total)) { pick->Release(); g_setupRetryAt = now + 5000; return; }
 		if (g_traceCapture) RS_VERBOSE_LOG("depth capture: footprint width=%u height=%u format=%u pitch=%u rows=%u bytes=%llu", fp.Footprint.Width, fp.Footprint.Height, static_cast<unsigned>(fp.Footprint.Format), fp.Footprint.RowPitch, rows, static_cast<unsigned long long>(total));
 		if (!CaptureOK(dev, g_al->Reset(), "allocator Reset") || !CaptureOK(dev, g_cl->Reset(g_al, nullptr), "command list Reset")) { pick->Release(); g_captureStopped = true; return; }
 		D3D12_TEXTURE_COPY_LOCATION src{}; src.pResource = pick; src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX; src.SubresourceIndex = 0;
@@ -744,7 +747,10 @@ namespace rs
 		{   // the tracked depth textures were created before the next copy's hooks exist: hand their references over
 			std::lock_guard g(g_mu);
 			out->texCount = 0;
-			for (auto* r : g_held) { if (out->texCount < 16) out->tex[out->texCount++] = r; else r->Release(); }
+			for (auto* r : g_held) {   // retired textures (before the last resize) stay excluded: they are released, not handed over
+				const auto f = g_info.find(r);
+				if (f != g_info.end() && f->second.serial >= g_minResourceSerial && out->texCount < 16) out->tex[out->texCount++] = r; else r->Release();
+			}
 			g_held.clear();
 			g_info.clear();
 		}

@@ -16,6 +16,7 @@ namespace rs
 		bool       g_loadTried = false;
 		int        g_slot = -1;                // the connected pad; -1 = none (probed again every 1.5 s, so a pad plugged in later is found)
 		DWORD      g_lastProbe = 0;
+		bool       g_surfWait = false;         // the Surface Map button was already held at the first snapshot: ignored until released
 		bool       g_haveSnapshot = false;     // the first snapshot after a connect / focus change only records the state, so a held button never fires
 
 		std::atomic<int>   g_count[kPadActionCount];
@@ -60,7 +61,7 @@ namespace rs
 		void ResetState()
 		{
 			for (bool& p : g_prev) p = false;
-			g_ltDown = g_rtDown = false; g_haveSnapshot = false; g_surfPadDown.store(false);
+			g_ltDown = g_rtDown = false; g_haveSnapshot = false; g_surfWait = false; g_surfPadDown.store(false);
 			SurfaceReset();
 		}
 	}
@@ -84,8 +85,8 @@ namespace rs
 
 		const WORD buttons = st.Gamepad.wButtons;
 		const BYTE lt = st.Gamepad.bLeftTrigger, rt = st.Gamepad.bRightTrigger;
-		g_ltDown = lt >= k.triggerPress ? true : (lt < k.triggerRelease ? false : g_ltDown);   // hysteresis: a trigger pulled half way does not flutter
-		g_rtDown = rt >= k.triggerPress ? true : (rt < k.triggerRelease ? false : g_rtDown);
+		g_ltDown = lt >= k.triggerPress ? true : (lt <= k.triggerRelease ? false : g_ltDown);   // hysteresis: a trigger pulled half way does not flutter
+		g_rtDown = rt >= k.triggerPress ? true : (rt <= k.triggerRelease ? false : g_rtDown);
 
 		// The first snapshot after a connect / focus change only records the state (nothing fires), so a button that is already held does not count as a press.
 		const bool record = !g_haveSnapshot;
@@ -98,7 +99,9 @@ namespace rs
 			g_prev[i] = d;
 		}
 
-		g_surfPadDown.store(!record && BindDown(k.surface, buttons));
+		const bool surfDown = BindDown(k.surface, buttons);   // held when the snapshot was taken: stays disarmed until it has been let go once
+		if (record) g_surfWait = surfDown; else if (!surfDown) g_surfWait = false;
+		g_surfPadDown.store(!g_surfWait && surfDown);
 	}
 
 	// tap / hold of the Surface Map button (only a press that began while the Surface Map was active counts, and leaving it cancels the press)
