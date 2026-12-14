@@ -340,12 +340,12 @@ namespace rs
 			}
 			if (!decoded || touched.empty() || static_cast<double>(implausible) / decoded > 0.01) {
 				RS_VERBOSE_LOG("depth validation: reject actual=%dx%d implausible=%u decoded=%u targetZ=%.3f verticalEnvelope=+/-%.1fm (heuristic)", w, h, implausible, decoded, j.cam.tz, heightLimit);
-				reject("multi-point reconstructed heights outside conservative capture envelope");
+				defer("multi-point reconstructed heights outside conservative capture envelope");
 				return;
 			}
 			{
 				std::lock_guard g(g_selMu);
-				if (j.outputEpoch != g_outputEpoch.load()) return;
+				if (j.outputEpoch != g_outputEpoch.load()) { for (int idx : touched) { sum[idx] = 0.f; cnt[idx] = 0; } return; }   // abandoned: the accumulators must be clean for the next job
 				if (g_sel != j.cand) { g_sel = j.cand; Log("depth height: using the %dx%d depth buffer (ground %.0f%% of it)", w, h, nzfrac * 100.0); }
 			}
 			const bool verbose = VerboseLogsEnabled();
@@ -630,7 +630,7 @@ namespace rs
 
 		// 2. submit the next copy - only when the view changed (or every 3 s, to catch late-loading terrain)
 		const DWORD now = GetTickCount();
-		if (g_pending || (g_setupFailed && now - g_lastSetupFailure < 1000)) return;
+		if (g_pending || (g_setupFailed && now - g_lastSetupFailure < 5000)) return;
 		const bool moved = !g_haveLastCam || std::fabs(cam.tx - g_lastCam.tx) > 0.05f || std::fabs(cam.ty - g_lastCam.ty) > 0.05f || std::fabs(cam.dist - g_lastCam.dist) > 0.05f
 			|| std::fabs(cam.px - g_lastCam.px) > 0.05f || std::fabs(cam.py - g_lastCam.py) > 0.05f || std::fabs(cam.pz - g_lastCam.pz) > 0.05f;
 		// until a depth buffer has been accepted, keep trying candidates quickly: nothing can be drawn before the first heights exist

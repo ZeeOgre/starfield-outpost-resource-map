@@ -220,7 +220,7 @@ namespace rs
 			if (phase == PadSurfacePhase::Completed || s.padFinishing) return;   // the finish plays
 
 			const bool held = hold.Num("Held", 0) > 0.5;
-			if (held && frame >= kHoldFirst && frame <= kHoldLast) s.mouseSawHeld = true;
+			if (held && !s.mouseWaitIdle && frame >= kHoldFirst && frame <= kHoldLast) s.mouseSawHeld = true;   // a repeated hold while the button stays down does not arm another toggle
 			if (s.mouseSawHeld && !held && frame > kHoldLast) { s.mouseSawHeld = false; s.mouseWaitIdle = true; OverlayToggleSurface(); }   // holding the mouse button repeats the hold: toggle once
 			if (!held && frame <= kIdleFrame) s.mouseWaitIdle = false;
 			if (s.mouseWaitIdle || held || s.mouseSawHeld) return;
@@ -510,7 +510,7 @@ namespace rs
 			s_down = down;
 		}
 
-		// True when the cursor is over the Resources button or the map's hint bar (the game's UI scales with the window height and is anchored at the left).
+		// True when the cursor is over the Resources button or the map's hint bar (the game's UI is a 16:9 area centered on the screen that scales with the window height).
 		bool OverButton()
 		{
 			const HWND wnd = GameWindow();
@@ -518,9 +518,11 @@ namespace rs
 			POINT pt{};
 			if (!wnd || !GetClientRect(wnd, &rc) || !GetCursorPos(&pt) || !ScreenToClient(wnd, &pt) || rc.bottom <= 0) return false;
 			const float h = static_cast<float>(rc.bottom);
-			const bool resourcesButton = pt.x >= 0.1208f * h && pt.x <= 0.417f * h && pt.y >= 0.6556f * h && pt.y <= 0.7326f * h;
+			const float uiW = std::min(static_cast<float>(rc.right), h * 16.f / 9.f), left = (static_cast<float>(rc.right) - uiW) * 0.5f;   // on a wider screen the menus sit between side bars
+			const float x = static_cast<float>(pt.x) - left;
+			const bool resourcesButton = x >= 0.1208f * h && x <= 0.417f * h && pt.y >= 0.6556f * h && pt.y <= 0.7326f * h;
 			// the map's hint bar (its buttons are drawn between 92 % and 95.5 % of the height, from 43 % of the width on): a click on one of its buttons must not place a marker either
-			const bool hintBar = pt.y >= 0.915f * h && pt.y <= 0.965f * h && pt.x >= 0.40f * static_cast<float>(rc.right);
+			const bool hintBar = pt.y >= 0.915f * h && pt.y <= 0.965f * h && x >= 0.40f * uiW;
 			return resourcesButton || hintBar;
 		}
 
@@ -602,7 +604,7 @@ namespace rs
 
 	void MenuUiMapFrame()
 	{
-		if (Unusable()) return;
+		if (Unusable()) { g_buttonLive = false; g_mapHover = 0; return; }   // the click filter and the overlay's own toggle must not wait for a button that is gone (no movie calls here)
 		std::unique_lock<std::mutex> lock(g_lock, std::try_to_lock);
 		if (!lock.owns_lock()) return;
 		const SlowLog slow("the Surface Map frame", g_slowMap);

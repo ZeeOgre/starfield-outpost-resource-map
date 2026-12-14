@@ -195,7 +195,7 @@ namespace rs
 		void HookComposite(void* renderer, void* graph, void* pass)
 		{
 			InFlight inflight;
-			if (!g_stopping && VerboseLogsEnabled() && SurfaceMapOpen()) {
+			if (!g_stopping && VerboseLogsEnabled() && OverlaySurfaceOn() && SurfaceMapOpen()) {
 				TraceComposite(pass);
 				std::lock_guard guard(terrainMutex);
 				DrawCompositeTerrain(graph, pass);
@@ -605,7 +605,7 @@ namespace rs
 			{
 				const bool smOpen = SurfaceMapOpen();
 				SMCamera cam;
-				const bool cameraOK = smOpen && GetSurfaceMapCamera(cam);
+				const bool cameraOK = smOpen && (g_smEnabled || VerboseLogsEnabled()) && GetSurfaceMapCamera(cam);
 				g_smActive = g_smEnabled && smOpen && cameraOK;
 				static int lastState = -1;
 				const int state = (smOpen ? 1 : 0) | (cameraOK ? 2 : 0) | (g_smEnabled ? 4 : 0) | (g_menuBlocksMap ? 8 : 0);

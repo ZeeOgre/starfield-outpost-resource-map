@@ -19,10 +19,11 @@ $game = Get-GameDir $GameDir
 $plugins = Get-PluginDir $game
 $kind = Get-InstalledKind $plugins
 
-if (-not $SkipBuild) { Invoke-Build "build-dev" $true $Deps }
-if (-not (Test-Path $script:DevStubDll) -or -not (Test-Path $script:DevCoreDll)) { throw "The developer build is missing (run without -SkipBuild)." }
+if (-not $SkipBuild -and $PSCmdlet.ShouldProcess("build-dev", "configure and build the developer build")) { Invoke-Build "build-dev" $true $Deps }
+if (-not $WhatIfPreference -and (-not (Test-Path $script:DevStubDll) -or -not (Test-Path $script:DevCoreDll))) { throw "The developer build is missing (run without -SkipBuild)." }
 
 if ($kind -eq "dev") {
+    if ($WhatIfPreference) { Write-Host "The dev stub is already installed; a real run only rebuilds the core."; return }
     Write-Host "The dev stub is already installed: the core was rebuilt ($(Get-FileHashShort $script:DevCoreDll))." -ForegroundColor Green
     if (Test-GameRunning) { Write-Host "Press F11 in the game to load it." }
     return
