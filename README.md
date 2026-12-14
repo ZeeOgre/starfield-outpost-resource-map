@@ -209,6 +209,10 @@ A merge that does not raise the version (a documentation change, for example, wh
 workflow compares the version before and after the push and stops there. Run the workflow by hand from the Actions tab (Release > Run workflow) to build and upload
 to Nexus Mods without a GitHub release, whatever the version is.
 
+### Surface Map render order
+
+On Starfield 1.16.244, the experimental pre-UI terrain draw is enabled with VerboseLogs=1 at a matching 5120x1440 SDR output. The planet card and POI icons were visually verified over biome and resource colors on Eridani III. Other configurations use the Present overlay with a planet-card exclusion.
+
 ## Credits
 Uses [Dear ImGui](https://github.com/ocornut/imgui) (MIT) and [MinHook](https://github.com/TsudaKageyu/minhook) (BSD 2-Clause).
 Author: tuffant21.
