@@ -10,6 +10,7 @@ namespace rs::addr
 {
 	enum Id : std::uint32_t
 	{
+		RenderGraphContext = 144161, // 1.16.244: native graphics recording context
 		ScaleformComposite = 145827, // 1.16.244: pass that blends the Scaleform movie over the scene
 		FindPassResource = 145523, // read-only render-graph resource lookup used by that pass
 		GridSurfaceCoordinate = 51765, // 1.16.244 RVA 78D660: G, surface output, context, int32 XY

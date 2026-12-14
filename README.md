@@ -181,7 +181,7 @@ The game folder is found from Steam; pass `-GameDir <folder>` or set `STARFIELD_
 From the repo folder, run:
 
 ```
-powershell -ExecutionPolicy Bypass -File package.ps1 -Version 1.1.0
+powershell -ExecutionPolicy Bypass -File package.ps1 -Version 1.2.0
 ```
 
 This builds the plugin and creates **`dist/OutpostResourceMap-<version>.zip`**. The zip contains:

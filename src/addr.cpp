@@ -123,6 +123,7 @@ namespace rs::addr
 		std::uint32_t rva = 0;
 		if (g_haveLib && id < g_offsets.size()) rva = g_offsets[id];
 		// This new mapping is independently verified only for 1.16.244. Never reuse a format-2 ID.
+		if (id == RenderGraphContext && (g_major != 1 || g_minor != 16 || g_build != 244 || rva != 0x2A7D600)) return 0;
 		if (id == ScaleformComposite && (g_major != 1 || g_minor != 16 || g_build != 244 || rva != 0x2B570F0)) return 0;
 		if (id == FindPassResource && (g_major != 1 || g_minor != 16 || g_build != 244 || rva != 0x2B15480)) return 0;
 		if (id == LookupForm && (g_major != 1 || g_minor != 16 || g_build != 244 || rva != 0x5DE3B0)) return 0;

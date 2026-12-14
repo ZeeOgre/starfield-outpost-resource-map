@@ -13,6 +13,9 @@
 #include "inflight.h"
 
 #include <d3d12.h>
+#include <d3dcompiler.h>
+#include <mutex>
+#include <wrl/client.h>
 #include <dxgi1_4.h>
 #include <atomic>
 #include <fstream>
@@ -82,10 +85,121 @@ namespace rs
 			}
 		}
 
+		struct SmQuad { ImVec2 p[4]; ImU32 col; };
+		std::mutex terrainMutex;
+		std::vector<SmQuad> terrainQuads;
+		Microsoft::WRL::ComPtr<ID3D12RootSignature> terrainRoot;
+		Microsoft::WRL::ComPtr<ID3D12PipelineState> terrainPipeline;
+		std::atomic<bool> terrainDrawn{ false };
+		int terrainGeneration = -1;
+
+		bool BuildTerrainPipeline(ID3D12GraphicsCommandList* list)
+		{
+			using Microsoft::WRL::ComPtr;
+			ComPtr<ID3D12Device> device;
+			if (FAILED(list->GetDevice(IID_PPV_ARGS(&device)))) return false;
+			D3D12_ROOT_PARAMETER param{};
+			param.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+			param.Constants.Num32BitValues = 9;
+			D3D12_ROOT_SIGNATURE_DESC root{ 1, &param };
+			ComPtr<ID3DBlob> serialized, vs, ps;
+			constexpr char shader[] = R"(
+				cbuffer Quad : register(b0) { float4 xy01; float4 xy23; uint rgba; }
+				struct Vertex { float4 pos : SV_Position; float4 color : COLOR; };
+				Vertex VS(uint id : SV_VertexID) {
+					Vertex v;
+					float2 p[4] = { xy01.xy, xy01.zw, xy23.zw, xy23.xy };
+					v.pos = float4(p[id], 0, 1);
+					v.color = float4(rgba & 255, (rgba >> 8) & 255, (rgba >> 16) & 255, rgba >> 24) / 255.0;
+					return v;
+				}
+				float4 PS(Vertex v) : SV_Target { return v.color; }
+			)";
+			if (FAILED(D3D12SerializeRootSignature(&root, D3D_ROOT_SIGNATURE_VERSION_1, &serialized, nullptr))
+				|| FAILED(device->CreateRootSignature(0, serialized->GetBufferPointer(), serialized->GetBufferSize(), IID_PPV_ARGS(&terrainRoot)))
+				|| FAILED(D3DCompile(shader, sizeof(shader)-1, nullptr, nullptr, nullptr, "VS", "vs_5_0", 0, 0, &vs, nullptr))
+				|| FAILED(D3DCompile(shader, sizeof(shader)-1, nullptr, nullptr, nullptr, "PS", "ps_5_0", 0, 0, &ps, nullptr))) return false;
+			D3D12_GRAPHICS_PIPELINE_STATE_DESC p{};
+			p.pRootSignature = terrainRoot.Get();
+			p.VS = {vs->GetBufferPointer(), vs->GetBufferSize()};
+			p.PS = {ps->GetBufferPointer(), ps->GetBufferSize()};
+			p.SampleMask = UINT_MAX;
+			p.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+			p.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+			p.RasterizerState.DepthClipEnable = TRUE;
+			p.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+			p.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+			p.NumRenderTargets = 1;
+			p.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+			p.SampleDesc.Count = 1;
+			auto& b = p.BlendState.RenderTarget[0];
+			b.BlendEnable = TRUE;
+			b.SrcBlend = D3D12_BLEND_SRC_ALPHA;
+			b.DestBlend = D3D12_BLEND_INV_SRC_ALPHA;
+			b.BlendOp = D3D12_BLEND_OP_ADD;
+			b.SrcBlendAlpha = D3D12_BLEND_ONE;
+			b.DestBlendAlpha = D3D12_BLEND_ZERO;
+			b.BlendOpAlpha = D3D12_BLEND_OP_ADD;
+			b.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_RED | D3D12_COLOR_WRITE_ENABLE_GREEN | D3D12_COLOR_WRITE_ENABLE_BLUE;
+			return SUCCEEDED(device->CreateGraphicsPipelineState(&p, IID_PPV_ARGS(&terrainPipeline)));
+		}
+
+		// Temporary visual probe of the output immediately before the native UI draw.
+		void DrawCompositeTerrain(void* graph, void* pass)
+		{
+			static std::atomic<bool> failed{ false };
+			if (failed.load()) return;
+			__try {
+				auto* args = static_cast<void**>(pass);
+				auto* desc = static_cast<unsigned char*>(args[0]);
+				auto* entries = desc + 0x10;
+				if (*reinterpret_cast<const int*>(desc + 8) >= 0)
+					entries = *reinterpret_cast<unsigned char**>(entries);
+				const auto* output = findPassResource(args[1], entries + 0x20);
+				if (!output) return;
+				const UINT w = *reinterpret_cast<const UINT*>(output + 0x14);
+				const UINT h = *reinterpret_cast<const UINT*>(output + 0x18);
+				if (w != 5120 || h != 1440) return; // target confirmed by the local trace
+				const auto* rtv = *reinterpret_cast<const D3D12_CPU_DESCRIPTOR_HANDLE* const*>(output + 8);
+				using GraphContextFn = const unsigned char* (*)(void*);
+				const auto context = reinterpret_cast<GraphContextFn>(addr::Resolve(addr::RenderGraphContext));
+				if (!rtv || !rtv->ptr || !context) return;
+				const auto* data = context(graph);
+				if (!data) return;
+				auto* list = *reinterpret_cast<ID3D12GraphicsCommandList* const*>(data + 0x60);
+				if (!list || list->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) return;
+				if (terrainGeneration != MapGeneration() || terrainQuads.empty()) return;
+				if (!terrainPipeline && !BuildTerrainPipeline(list)) { failed.store(true); Log("surface composite: terrain pipeline unavailable"); return; }
+				const D3D12_VIEWPORT viewport{ 0.f, 0.f, float(w), float(h), 0.f, 1.f };
+				const D3D12_RECT scissor{ 0, 0, LONG(w), LONG(h) };
+				list->OMSetRenderTargets(1, rtv, FALSE, nullptr);
+				list->RSSetViewports(1, &viewport);
+				list->RSSetScissorRects(1, &scissor);
+				list->SetGraphicsRootSignature(terrainRoot.Get());
+				list->SetPipelineState(terrainPipeline.Get());
+				list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+				for (const auto& q : terrainQuads) {
+					auto ndc = [&](int i) { return ImVec2(2.f * q.p[i].x / w - 1.f, 1.f - 2.f * q.p[i].y / h); };
+					const struct { ImVec2 p[4]; ImU32 color; } constants{ { ndc(0), ndc(1), ndc(2), ndc(3) }, q.col };
+					list->SetGraphicsRoot32BitConstants(0, 9, &constants, 0);
+					list->DrawInstanced(4, 1, 0, 0);
+				}
+				if (!terrainDrawn.exchange(true)) Log("surface composite: recorded pre-UI terrain (%zu quads)", terrainQuads.size());
+			} __except (EXCEPTION_EXECUTE_HANDLER) {
+				failed.store(true);
+				terrainDrawn = false;
+				Log("surface composite: terrain draw disabled after a fault");
+			}
+		}
+
 		void HookComposite(void* renderer, void* graph, void* pass)
 		{
 			InFlight inflight;
-			if (!g_stopping && VerboseLogsEnabled() && SurfaceMapOpen()) TraceComposite(pass);
+			if (!g_stopping && VerboseLogsEnabled() && SurfaceMapOpen()) {
+				TraceComposite(pass);
+				std::lock_guard guard(terrainMutex);
+				DrawCompositeTerrain(graph, pass);
+			}
 			originalComposite(renderer, graph, pass);
 		}
 
@@ -720,7 +834,6 @@ namespace rs
 			const bool haveBounds = GetSurfaceMapBounds(bnd);           // only draw inside the terrain the game has loaded
 			// The squares only change when the camera moves, the map data changes, or the terrain heights / depth capture are refreshed. While none of that
 			// happens the finished quads are drawn again as they are; that is what keeps a still Surface Map cheap.
-			struct SmQuad { ImVec2 p[4]; ImU32 col; };
 			static std::vector<SmQuad> s_quads;
 			static struct { bool valid = false; float tx = 0, ty = 0, dist = 0, W = 0, H = 0, proj[16] = {}; long long rev = 0; const DepthView* depth = nullptr; DWORD built = 0; } s_key;
 
@@ -847,6 +960,14 @@ namespace rs
 				s_key.valid = true; s_key.tx = cam.tx; s_key.ty = cam.ty; s_key.dist = cam.dist; s_key.W = W; s_key.H = H; s_key.rev = rev; s_key.depth = depth.get(); s_key.built = tickNow;
 				std::memcpy(s_key.proj, cam.proj, sizeof(s_key.proj));
 			}
+				{
+					std::lock_guard guard(terrainMutex);
+					if (W == 5120 && H == 1440 && g_fmt == DXGI_FORMAT_R8G8B8A8_UNORM && originalComposite && VerboseLogsEnabled()) {
+						terrainQuads = s_quads;
+						terrainGeneration = MapGeneration();
+					}
+				}
+				if (!terrainDrawn.load() || W != 5120 || H != 1440 || !VerboseLogsEnabled())
 				{   // the squares are plain filled quads: write their vertices straight into the draw list (AddQuadFilled would add an anti-aliasing fringe to each)
 					// A prompt over the map (fast travel...) is a centred box: leave that area free so the squares do not cover it.
 					static std::vector<SmQuad> s_visible;
@@ -1067,6 +1188,10 @@ namespace rs
 				WaitForSingleObject(g_fenceEvent, 2000);
 			}
 
+			{
+				std::lock_guard guard(terrainMutex);
+				terrainQuads.clear();
+			}
 			ImGui_ImplDX12_NewFrame();
 			ImGui_ImplWin32_NewFrame();
 			ImGui::NewFrame();
@@ -1167,6 +1292,11 @@ namespace rs
 		{
 			InFlight inflight;
 			if (g_stopping) return oResize(sc, bc, w, h, fmt, fl);
+			{
+				std::lock_guard guard(terrainMutex);
+				terrainQuads.clear();
+				terrainDrawn = false;
+			}
 			if (g_init) { WaitIdle(); ReleaseFrames(); }
 			DepthBeginResize();
 			HRESULT hr = oResize(sc, bc, w, h, fmt, fl);
@@ -1204,6 +1334,8 @@ namespace rs
 			ImGui_ImplWin32_Shutdown();
 			ImGui::DestroyContext();
 		}
+		terrainPipeline.Reset();
+		terrainRoot.Reset();
 		CleanupInit();   // frames, command list, fence, heaps, device reference
 		g_init = false;
 		g_queue = nullptr;
