@@ -635,6 +635,19 @@ namespace rs
 				out = ImVec2((xc * inv + 1.f) * 0.5f * sw, (1.f - yc * inv) * 0.5f * sh);
 				return true;
 			}
+			// Inverse of Project for points on the horizontal plane z = planeZ: where the ray through screen pixel (sx, sy) meets it. False when the ray
+			// is parallel to the plane or leaves it behind the camera (a pixel at or above the horizon).
+			inline bool OnPlane(float sx, float sy, float planeZ, float& x, float& y) const
+			{
+				const float nx = 2.f * sx / sw - 1.f, ny = 1.f - 2.f * sy / sh;
+				const float a1 = M[0] - nx * M[12], b1 = M[1] - nx * M[13], c1 = -((M[2] - nx * M[14]) * planeZ + M[3] - nx * M[15]);
+				const float a2 = M[4] - ny * M[12], b2 = M[5] - ny * M[13], c2 = -((M[6] - ny * M[14]) * planeZ + M[7] - ny * M[15]);
+				const float det = a1 * b2 - a2 * b1;
+				if (std::fabs(det) < 1e-9f) return false;
+				x = (c1 * b2 - c2 * b1) / det;
+				y = (a1 * c2 - a2 * c1) / det;
+				return std::isfinite(x) && std::isfinite(y) && M[12] * x + M[13] * y + M[14] * planeZ + M[15] >= 1.f;
+			}
 		};
 
 		// Sample a closed horizontal circle. Only height can change during repair.
@@ -901,6 +914,21 @@ namespace rs
 			std::memcpy(f.player, player, sizeof(f.player));
 			const float focal = W * 0.5f * std::sqrt(cam.proj[0] * cam.proj[0] + cam.proj[1] * cam.proj[1] + cam.proj[2] * cam.proj[2]);   // pixel focal length (the row's length: its sign and direction follow the map's rotation)
 			f.half = std::min(6000.f, cam.dist * 1.15f);
+			// The camera looks over the ground at a slant, so the far side of the screen (and its corners) shows ground well beyond one camera distance from
+			// the target. Widen the requested square until it holds everything the screen can see: the ground points under the corners and edge midpoints.
+			{
+				float reach = 0.f;
+				const float sxs[8] = { 0.f, W * 0.5f, W, 0.f, W, 0.f, W * 0.5f, W }, sys[8] = { 0.f, 0.f, 0.f, H * 0.5f, H * 0.5f, H, H, H };
+				for (int i = 0; i < 8; ++i) {
+					float gx, gy;
+					if (f.pr.OnPlane(sxs[i], sys[i], cam.tz, gx, gy)) reach = std::max(reach, std::max(std::fabs(gx - cam.tx), std::fabs(gy - cam.ty)));
+					else reach = 6000.f;   // the horizon is in view: ask for as much as the cap allows
+				}
+				const float wide = std::min(6000.f, reach * 1.05f);
+				static float s_lastLogged = -1.f;
+				if (VerboseLogsEnabled() && std::fabs(wide - s_lastLogged) > 64.f && (s_lastLogged = wide, true)) Log("surface footprint: screen reaches %.0f m from the target; requesting half=%.0f (camera distance %.0f -> %.0f)", reach, std::max(f.half, wide), cam.dist, f.half);
+				f.half = std::max(f.half, wide);
+			}
 			f.ppm = focal / cam.dist;
 			f.haveBounds = GetSurfaceMapBounds(f.bounds);
 			f.depth = DepthViewLatest(cam);
@@ -953,7 +981,9 @@ namespace rs
 			const DepthView* depth = f.depth.get();
 			for (auto& swatch : mv.swatches) swatch.visible = false;
 			g_surfQuads.clear();
-			struct Run { bool on = false; float x0 = 0, y = 0, s = 0, z0 = 0, z1 = 0; int n = 0; unsigned color = 0; } run;
+			struct Run { bool on = false; float x0 = 0, y = 0, s = 0, z0 = 0, z1 = 0; int n = 0; unsigned color = 0; int band = 0; } run;
+			// Verbose diagnostics: squares considered / without terrain height / judged hidden by the depth test, by screen third (top, middle, bottom).
+			int st[3][3] = {};
 			// the terrain height for a square: from the stored height grid, or - where that has nothing yet - straight from the newest depth capture
 			// Index heights by the retained cell list. Panning or rotating changes projection,
 			// while a new list or changed terrain invalidates the corresponding samples.
@@ -966,15 +996,23 @@ namespace rs
 					if (!TerrainHeightRobust(x, y, &cache.z[part])) cache.z[part] = NAN;
 					cache.sampled |= 1u << part;
 				}
-				if (std::isfinite(cache.z[part])) { *z = cache.z[part]; return true; }
-				return depth && DepthSurfaceZ(*depth, x, y, cam.tz, 400.f, z);
+				// A height far from the target's plane is a bad sample (it would draw the square edge-on, as a thin dark line), so it counts as unknown.
+				const float limit = std::max(150.f, cam.dist * 0.25f);
+				if (std::isfinite(cache.z[part]) && std::fabs(cache.z[part] - cam.tz) <= limit) { *z = cache.z[part]; return true; }
+				if (!depth) return false;
+				float zz;
+				if (DepthSurfaceZ(*depth, x, y, cam.tz, 400.f, &zz) && std::fabs(zz - cam.tz) <= limit) { *z = zz; return true; }
+				// Beyond what the depth capture covers (the far side of the screen has no terrain depth) the height is unknown. At that distance a few metres
+				// of error move a square by a pixel or two, so it is placed on the target's ground plane rather than left out.
+				*z = cam.tz;
+				return true;
 			};
 			auto flush = [&]() {
 				if (!run.on) return;
 				run.on = false;
 				const float wx0 = mv.centerX + run.x0, wy = mv.centerY + run.y, wx1 = wx0 + run.s * run.n;
 				// under the ground / behind a ridge: test the first and the last square of the run (both must be hidden)
-				if (depth && DepthHidden(*depth, wx0 + run.s * 0.5f, wy + run.s * 0.5f, run.z0) && DepthHidden(*depth, wx1 - run.s * 0.5f, wy + run.s * 0.5f, run.z1)) return;
+				if (depth && DepthHidden(*depth, wx0 + run.s * 0.5f, wy + run.s * 0.5f, run.z0) && DepthHidden(*depth, wx1 - run.s * 0.5f, wy + run.s * 0.5f, run.z1)) { st[run.band][2] += run.n; return; }
 				ImVec2 mid;
 				if (!pr.Project(0.5f * (wx0 + wx1), wy + run.s * 0.5f, 0.5f * (run.z0 + run.z1), mid) || FarOffScreen(mid, W, H)) return;
 				SmQuad q;
@@ -988,16 +1026,18 @@ namespace rs
 				ImVec2 approx;
 				if (pr.Project(wx + hs, wy + hs, cam.tz, approx) &&
 					(approx.x < -margin || approx.x > W + margin || approx.y < -margin || approx.y > H + margin)) continue;
+				const int band = std::clamp(static_cast<int>(approx.y / (H / 3.f)), 0, 2);
+				++st[band][0];
 				if (c.size >= 24.f) {   // big (coarse) squares are drawn as 2 x 2 pieces, each with its own height and its own visibility test, so they hug the terrain like the fine ones
 					flush();
 					const float s = c.size * 0.5f;
 					for (int py = 0; py < 2; ++py) for (int px = 0; px < 2; ++px) {
 						const float qx = wx + px * s, qy = wy + py * s, cx = qx + s * 0.5f, cy = qy + s * 0.5f;
 						float qz;
-						if (!groundZ(heights[index], py * 2 + px, cx, cy, &qz)) continue;
+						if (!groundZ(heights[index], py * 2 + px, cx, cy, &qz)) { ++st[band][1]; continue; }
 						ImVec2 mid;
 						if (!pr.Project(cx, cy, qz, mid)) continue;
-						if (depth && DepthHidden(*depth, cx, cy, qz)) continue;
+						if (depth && DepthHidden(*depth, cx, cy, qz)) { ++st[band][2]; continue; }
 						if (FarOffScreen(mid, W, H)) continue;
 						if (c.biomeId && mid.x >= 0 && mid.x < W && mid.y >= 0 && mid.y < H)
 							for (auto& b : mv.swatches) if (b.id == c.biomeId) { b.visible = true; break; }
@@ -1008,16 +1048,24 @@ namespace rs
 				}
 				const int maxRun = c.size * f.ppm < 7.f ? 8 : 1;   // squares narrower than 7 pixels are joined, wider ones are not
 				float z;
-				if (!groundZ(heights[index], 0, wx + hs, wy + hs, &z)) { flush(); continue; }   // no terrain seen here yet
+				if (!groundZ(heights[index], 0, wx + hs, wy + hs, &z)) { ++st[band][1]; flush(); continue; }   // no terrain seen here yet
 				if (run.on && run.s == c.size && run.y == c.y && run.color == c.color && run.n < maxRun && std::fabs(c.x - (run.x0 + run.s * run.n)) < 0.01f && std::fabs(z - run.z1) < 1.5f) {
 					++run.n; run.z1 = z;
 				} else {
 					flush();
-					run = { true, c.x, c.y, c.size, z, z, 1, c.color };
+					run = { true, c.x, c.y, c.size, z, z, 1, c.color, band };
 				}
 			}
 			flush();
-			if (VerboseLogsEnabled()) ++g_redraw.completedBuilds;
+			if (VerboseLogsEnabled()) {
+				++g_redraw.completedBuilds;
+				static DWORD s_lastStats = 0;
+				if (f.tickNow - s_lastStats >= 3000) {
+					s_lastStats = f.tickNow;
+					static const char* const kBand[3] = { "top", "middle", "bottom" };
+					for (int b = 0; b < 3; ++b) Log("surface squares %-6s third: %d on screen, %d without terrain height, %d hidden by depth (cells %s, quads total %zu)", kBand[b], st[b][0], st[b][1], st[b][2], g_surfCoarse ? "coarse" : "fine", g_surfQuads.size());
+				}
+			}
 			g_surfVisibleValid = false;
 			SurfaceKey& key = g_surfKey;
 			key.generation = f.generation;
@@ -1380,7 +1428,7 @@ namespace rs
 				mv.legend.clear();
 				mv.playerBiome.clear();
 			}
-			MapSetInterest(true, cam.tx, cam.ty, std::min(cam.dist, 5000.f));
+			MapSetInterest(true, cam.tx, cam.ty, std::min(std::max(cam.dist, f.half / 1.15f), 5000.f));   // the fine scan must reach what the screen shows, not just one camera distance
 			static int lastValid = -1;
 			if (lastValid != static_cast<int>(mv.valid)) { RS_VERBOSE_LOG("surface visibility: resourceMapValid=%d scanning=%d; rings independent of resource scan", mv.valid, mv.scanning); lastValid = mv.valid; }
 

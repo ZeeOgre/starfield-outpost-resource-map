@@ -55,7 +55,7 @@ namespace rs
 	namespace
 	{
 		// ======================= tracking of depth textures =======================
-		struct DInfo { UINT64 w{}; UINT h{}; DXGI_FORMAT fmt{}; UINT64 serial{}; DWORD created{}; };
+		struct DInfo { UINT64 w{}; UINT h{}; DXGI_FORMAT fmt{}; UINT64 serial{}; DWORD created{}; std::uintptr_t heap{}; UINT64 heapOffset{}; bool placed{}; };   // heap/offset/placed: how the game created it (diagnostics)
 		UINT64 g_resourceSerial = 0, g_minResourceSerial = 0; // guarded by g_mu
 		DWORD g_lastNearCreation = 0;
 		std::atomic<float> g_actualW{ 0 }, g_actualH{ 0 };
@@ -81,9 +81,11 @@ namespace rs
 				return RelErr2(static_cast<double>(info.w), static_cast<double>(info.h), width, height);
 			};
 			const double full = error(W, H);
-			if (full < 0.005) return -1; // observed full-size/padded source first; still requires validation
 			const double snapped = error(preset.width * 0.5, preset.height * 0.5);
-			if (snapped < 1e-12) return 0;                 // forced standard half-size first
+			// The standard half-size buffer comes first: in the Surface Map it holds terrain depth for the whole screen, while the full-size one can miss the far
+			// terrain (about 74% of it in the log). If the half-size buffer is unusable the full-size one is still tried (see the hold in DepthTick).
+			if (snapped < 1e-12) return -1;
+			if (full < 0.005) return 0; // observed full-size/padded source next; still requires validation
 			const double actual = error(W * 0.5, H * 0.5);
 			if (actual < 0.005) return 1;                 // near actual half-size: newest first, including padded/windowed textures
 			return 2 + std::min(snapped, actual);         // remaining candidates still get tried
@@ -116,7 +118,7 @@ namespace rs
 			return d->Format == DXGI_FORMAT_R32G8X24_TYPELESS && (d->Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0;
 		}
 
-		inline void Record(void* out, const D3D12_RESOURCE_DESC* d)
+		inline void Record(void* out, const D3D12_RESOURCE_DESC* d, std::uintptr_t heap = 0, UINT64 heapOffset = 0, bool placed = false)
 		{
 			if (!out || !d || !DepthLike(d)) return;   // the common case (almost every texture) returns right here
 			auto* r = static_cast<ID3D12Resource*>(out);
@@ -142,7 +144,7 @@ namespace rs
 					}
 					g_lastNearCreation = now;
 				}
-				g_info[r] = { d->Width, d->Height, d->Format, serial, GetTickCount() };
+				g_info[r] = { d->Width, d->Height, d->Format, serial, GetTickCount(), heap, heapOffset, placed };
 				r->AddRef();
 				g_held.push_back(r);
 				// keep at most kMaxHeld textures and kMaxHeldBytes of video memory alive: our references stop the game from freeing them
@@ -171,8 +173,13 @@ namespace rs
 				const auto args = std::forward_as_tuple(a...);
 				constexpr size_t n = sizeof...(A);
 				void** pp = std::get<n - 1>(args);
-				if (!g_stopping && SUCCEEDED(hr) && pp && std::get<n - 2>(args) == __uuidof(ID3D12Resource))
-					Record(*pp, static_cast<const D3D12_RESOURCE_DESC*>(std::get<2>(args)));
+				if (!g_stopping && SUCCEEDED(hr) && pp && std::get<n - 2>(args) == __uuidof(ID3D12Resource)) {
+					std::uintptr_t heap = 0; UINT64 heapOffset = 0; bool placed = false;
+					if constexpr (std::is_same_v<std::tuple_element_t<0, std::tuple<A...>>, ID3D12Heap*>) {   // CreatePlacedResource(1): the texture lives in a heap the game shares between resources
+						heap = reinterpret_cast<std::uintptr_t>(std::get<0>(args)); heapOffset = std::get<1>(args); placed = true;
+					}
+					Record(*pp, static_cast<const D3D12_RESOURCE_DESC*>(std::get<2>(args)), heap, heapOffset, placed);
+				}
 				return hr;
 			}
 		};
@@ -363,6 +370,27 @@ namespace rs
 			long long nz = 0, ns = 0;
 			for (size_t i = 0, n = j.d.size(); i < n; i += 7) { ++ns; const float v = j.d[i]; if (v > 1e-7f && v < 1.f) ++nz; }
 			const double nzfrac = ns ? static_cast<double>(nz) / static_cast<double>(ns) : 0.0;
+			if (VerboseLogsEnabled()) {   // where the buffer holds terrain depth: 8 x 6 blocks of the screen, top row first, percent of valid pixels
+				static std::unordered_map<unsigned long long, DWORD> s_lastGridLog;   // worker thread only; one entry per buffer size
+				DWORD& last = s_lastGridLog[(static_cast<unsigned long long>(w) << 32) | static_cast<unsigned>(h)];
+				const DWORD tnow = GetTickCount();
+				if (!last || tnow - last >= 4000) {
+					last = tnow;
+					char line[600]; int n = snprintf(line, sizeof(line), "depth coverage grid %dx%d (overall %.0f%%), rows top to bottom:", w, h, nzfrac * 100.0);
+					for (int gy = 0; gy < 6; ++gy) {
+						n += snprintf(line + n, sizeof(line) - n, " |");
+						for (int gx = 0; gx < 8; ++gx) {
+							int valid = 0, total = 0;
+							for (int y = gy * h / 6; y < (gy + 1) * h / 6; y += 8) for (int x = gx * w / 8; x < (gx + 1) * w / 8; x += 8) { ++total; const float v = j.d[static_cast<size_t>(y) * w + x]; if (v > 1e-7f && v < 1.f) ++valid; }
+							n += snprintf(line + n, sizeof(line) - n, " %3d", total ? 100 * valid / total : 0);
+						}
+					}
+					Log("%s", line);
+					DInfo di{}; bool known = false;
+					{ std::lock_guard g(g_mu); const auto it = g_info.find(j.cand); if (it != g_info.end()) { di = it->second; known = true; } }
+					if (known) Log("depth buffer origin %dx%d: serial=%llu %s heap=%p offset=%llu bytes~%llu createdAgo=%lums", w, h, static_cast<unsigned long long>(di.serial), di.placed ? "placed" : "committed", reinterpret_cast<void*>(di.heap), static_cast<unsigned long long>(di.heapOffset), static_cast<unsigned long long>(di.w * di.h * 8), static_cast<unsigned long>(tnow - di.created));
+				}
+			}
 			bool already;
 			{ std::lock_guard g(g_selMu); already = (g_sel == j.cand); }
 			float centerD = 0;
@@ -378,7 +406,7 @@ namespace rs
 					if (!Current(j)) return;
 					// Give a previously working texture one early retry, then let alternatives compete.
 					const bool firstMiss = j.cand == g_preferred && !g_retryAt.count(j.cand);
-					g_retryAt[j.cand] = GetTickCount() + (firstMiss ? 200 : 1000);
+					g_retryAt[j.cand] = GetTickCount() + (firstMiss || g_sinceOpen < 2500 ? 150 : 1000);   // just after opening the map the terrain pass is still filling the buffer: look again soon
 					if (g_sel == j.cand) SetSel(nullptr);
 				}
 				RS_VERBOSE_LOG("depth height: candidate %dx%d deferred: %s ground=%.2f%% ratio=%.6g selected=%d", w, h, why, nzfrac * 100., matchRatio, already);
@@ -643,7 +671,12 @@ namespace rs
 			const float inv = 1.f / wc;
 			const float xc = M[0] * x + M[1] * y + M[2] * zz + M[3], yc = M[4] * x + M[5] * y + M[6] * zz + M[7];
 			const int px = static_cast<int>(std::floor((xc * inv + 1.f) * 0.5f * v.w)), py = static_cast<int>(std::floor((1.f - yc * inv) * 0.5f * v.h));
-			if (px < 0 || py < 0 || px >= v.w || py >= v.h) return -1;
+			if (px < 0 || px >= v.w) return -1;
+			// The vertical line through (x, y) climbs up the screen as z grows. A point that projects above the top edge is above the visible ground
+			// and one below the bottom edge is under it. Without this, the bracket's ends fall off the screen for the far (top) and near (bottom) rows
+			// and no height was found there at all, so no resource squares were drawn in them.
+			if (py < 0) return 0;
+			if (py >= v.h) return 1;
 			const float dv = v.d[static_cast<size_t>(py) * v.w + px];
 			if (!(dv > 1e-7f && dv < 1.f)) return -1;
 			const float den = dv - (1.f - v.lam);
@@ -880,8 +913,13 @@ namespace rs
 			if (!pick) {
 				// Finish the untried pool before revisiting deferred candidates. Otherwise a
 				// short cooldown at low frame rates can starve the bottom of the ranking.
+				// Just after the map opens, the standard half-size buffer is often still empty for a moment. Wait for it (up to 1.5 s) instead of settling for a
+				// full-size buffer that misses the far terrain and then switching a second later.
+				const bool hold = g_sinceOpen < 1500 && nCands > 0 && cands[0].score < -0.5;
 				for (int i = 0; i < nCands; ++i) {
-					if (!g_retryAt.count(cands[i].r)) { pick = cands[i].r; break; }
+					if (g_retryAt.count(cands[i].r)) continue;
+					if (hold && cands[i].score > cands[0].score) break;
+					pick = cands[i].r; break;
 				}
 				if (!pick) {
 					LONG oldestAge = -1;
