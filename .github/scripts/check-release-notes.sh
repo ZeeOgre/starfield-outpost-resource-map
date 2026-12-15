@@ -72,9 +72,9 @@ check_note() {
 	return "$bad"
 }
 
-# the note as plain text for Nexus Mods: headings become "Heading:", links keep only their text, no bold or code marks, bullets are "- ", a blank line before each heading
+# the note as plain text for Nexus Mods: headings become "Heading:", links keep only their text, no bold or code marks, no (#123) issue references, bullets are "- ", a blank line before each heading
 plain_text() {
-	sed -E 's/^#{1,6}[[:space:]]*(.*[^[:space:]])[[:space:]]*$/\1:/; s/\[([^]]+)\]\([^)]*\)/\1/g; s/\*\*//g; s/`//g; s/^[[:space:]]*\*[[:space:]]+/- /; s/[[:space:]]+$//' |
+	sed -E 's/^#{1,6}[[:space:]]*(.*[^[:space:]])[[:space:]]*$/\1:/; s/\[([^]]+)\]\([^)]*\)/\1/g; s/\*\*//g; s/`//g; s/[[:space:]]*\(#[0-9]+(, #[0-9]+)*\)//g; s/^[[:space:]]*\*[[:space:]]+/- /; s/[[:space:]]+$//' |
 		awk '/^[^-].*:$/ && NR > 1 && prev != "" { print "" } { print; prev = $0 }' |
 		sed -e :a -e '/^\n*$/{$d;N;ba' -e '}'
 }
