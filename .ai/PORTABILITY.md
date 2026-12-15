@@ -76,3 +76,9 @@ Struct layouts. Offsets like `player+0x8C` or `NiCamera+0x180` can move in a big
 ## 6. What "any version" can honestly mean
 Works unmodified across updates as long as the Address Library for that version exists and Bethesda has not changed the ~20 struct offsets or rewritten the
 handful of engine functions. When something does change, the affected feature switches itself off with a clear log line instead of breaking the game.
+
+## Native color, biome and coordinate additions (1.16.244 only)
+
+The follow-up helpers are strictly runtime/RVA gated, even when a format-5 entry exists on another version. Verified mappings and argument/ownership contracts are listed in [BIOME_RESEARCH.md](BIOME_RESEARCH.md#verified-native-helpers). Loaded color layouts are IRES normalized RGB +0xE0/+0xE4/+0xE8 and BIOM BGRA CNAM/BMC3/BMC1/BMC2 +0x3E8/+0x3EC/+0x3F0/+0x3F4. Native name decoding uses the BIOM localized string at +0x40. Historical CommonLib layouts do not establish compatibility.
+
+A failed native color read retains the plugin palette; missing spatial biome helpers leave unknown squares untinted. Coordinate helpers publish unavailable or a supported cached-grid estimate instead of guessing a conversion. Reference-handle lookup and release must both resolve before retaining references. Startup self-tests report all new IDs. See `src/addr.cpp` for the exact version/RVA gates and `src/offsets.h` for the verified structure constants.

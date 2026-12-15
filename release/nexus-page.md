@@ -43,10 +43,15 @@ The first time the game runs the mod creates its settings in [i]Documents\My Gam
 [*][b]One resource at a time[/b] - cycle through the resources to see only one on the maps.
 [/list]
 
+The default green ring follows the loaded outpost radius. Set a second radius in settings.ini to compare two areas. Resources found only beyond the smaller circle appear under Outer Radius. Terrain-following rings preserve horizontal distances. A yellow ring indicates a custom distance or a fallback when the live radius is unavailable.
+
 [b]Default keys[/b]
 [list]
 [*][b]F1[/b] - Outpost Resources panel on/off (while the Surface Map is open: hold it to switch the resource squares on the map on/off)
 [*][b]F2[/b] - Mini map on/off
+[*][b]F3[/b] - toggle biome tints and Surface Map swatches
+[*][b]F4[/b] - toggle estimated Surface Map latitude and longitude
+[*][b]F5[/b] - switch between game and plugin resource colors
 [*][b]Numpad - / +[/b] - mini map zoom out / in
 [*][b]Numpad .[/b] - show one resource at a time (press again to cycle)
 [/list]
@@ -105,7 +110,7 @@ Thanks for trying Outpost Resource Map. Quick start: install SFSE and the Addres
 
 ## Version and file info
 - Main file name: Outpost Resource Map
-- Version: 1.1.0 (the release workflow fills this in automatically from `src/main.cpp`, see below)
-- Upload: `dist\OutpostResourceMap-1.1.0.zip` (use "Main file")
-- Description of the file: "1.1.0: Controller support, a Resources button on the Surface Map, hint buttons on the scanner and Surface Map. Requires SFSE and Address Library for SFSE Plugins."
+- Version: the number in the `VERSION` file (the release workflow fills this in automatically, see below)
+- Upload: `dist\OutpostResourceMap-<version>.zip` (use "Main file")
+- Description of the file: the one-line `summary` of `release-notes/<version>.md` (the release workflow fills this in; Nexus allows 255 characters). Changelog: the rest of that note, also filled in by the workflow.
 - The GitHub release workflow can upload new versions of this file for you (`.github/workflows/nexus-upload.yml`); it needs the repository secret `NEXUSMODS_API_KEY` and the repository variable `NEXUS_FILE_ID`.

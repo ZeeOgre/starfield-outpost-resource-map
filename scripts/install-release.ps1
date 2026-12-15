@@ -17,8 +17,8 @@ $game = Get-GameDir $GameDir
 $plugins = Get-PluginDir $game
 if ((Test-GameRunning) -and -not $WhatIfPreference) { throw "Starfield is running. Close it first (the plugin cannot be replaced while it is loaded)." }
 
-if (-not $SkipBuild) { Invoke-Build "build" $false $Deps }
-if (-not (Test-Path $script:ReleaseDll)) { throw "Nothing to install: $script:ReleaseDll does not exist (run without -SkipBuild)." }
+if (-not $SkipBuild -and $PSCmdlet.ShouldProcess("build", "configure and build the release build")) { Invoke-Build "build" $false $Deps }
+if (-not $WhatIfPreference -and -not (Test-Path $script:ReleaseDll)) { throw "Nothing to install: $script:ReleaseDll does not exist (run without -SkipBuild)." }
 
 $before = Get-InstalledKind $plugins
 if ($PSCmdlet.ShouldProcess($plugins, "install the release build (replaces: $before)")) {

@@ -4,45 +4,22 @@
 #include "core_api.h"
 #include "core_path.h"
 #include "log.h"
+#include "sfse_abi.h"
+#include "version.h"
 
 #include <windows.h>
 #include <cstdint>
 #include <cwchar>
 #include <string>
 
-// Mirrors SFSE::PluginVersionData (size 0x25C), see main.cpp.
-struct PluginVersionData
-{
-	std::uint32_t dataVersion;
-	std::uint32_t pluginVersion;
-	char          pluginName[256];
-	char          author[256];
-	std::uint32_t addressIndependence;
-	std::uint32_t structureIndependence;
-	std::uint32_t compatibleVersions[16];
-	std::uint32_t seVersionRequired;
-	std::uint32_t reservedNonBreaking;
-	std::uint32_t reservedBreaking;
-};
-static_assert(sizeof(PluginVersionData) == 0x25C);
-
-extern "C" __declspec(dllexport) constinit PluginVersionData SFSEPlugin_Version = {
-	1,
-	(1u << 24) | (1u << 16),   // 1.1.0
-	"Outpost Resource Map (hot reload)",
-	"tuffant21",
-	1 << 2,
-	1 << 3,
-	{ 0 },
-	0, 0, 0
-};
+extern "C" __declspec(dllexport) constinit rs::sfse::PluginVersionData SFSEPlugin_Version = rs::sfse::MakeVersionData("Outpost Resource Map (hot reload)", rs::kPluginVersion);
 
 namespace
 {
-	struct SFSEInterface { std::uint32_t sfseVersion, runtimeVersion, interfaceVersion; void* (*QueryInterface)(std::uint32_t); };
-	struct SFSETaskInterface { std::uint32_t interfaceVersion; void (*AddTask)(void*); void (*AddPermanentTask)(void*); };
 
 	const void*     g_sfse = nullptr;
+	rs::HandOff     g_pending{};           // depth references from the stopped core, kept until a new core has taken them over
+	bool            g_havePending = false;
 	HMODULE         g_mod = nullptr;
 	wchar_t         g_copy[MAX_PATH]{};
 	CoreInitFn      g_init = nullptr;
@@ -96,11 +73,22 @@ namespace
 		auto tick = reinterpret_cast<CoreTickFn>(GetProcAddress(m, "Core_Tick"));
 		auto shut = reinterpret_cast<CoreShutdownFn>(GetProcAddress(m, "Core_Shutdown"));
 		if (!init || !tick || !shut) { rs::Log("hot reload: core is missing its exports"); FreeLibrary(m); DeleteFileW(g_copy); return false; }
-		g_mod = m; g_init = init; g_tick = tick; g_shut = shut;
+		g_mod = m; g_init = init; g_shut = shut;
 		++g_generation;
 		g_loadedTime = t;
 		rs::Log("hot reload: ---- core #%d loaded (%llu bytes)", g_generation, size);
-		g_init(g_sfse, in);
+		const bool started = g_init(g_sfse, in);
+		// Once Core_Init has run the core owns the depth references (on failure it released them while unwinding): drop the pending copy.
+		if (in == &g_pending) { g_pending = rs::HandOff{}; g_havePending = false; }
+		if (!started) {
+			rs::Log("hot reload: the core failed to start");
+			rs::HandOff leftover{};
+			if (g_shut(&leftover)) { rs::ReleaseHandOff(leftover); FreeLibrary(g_mod); DeleteFileW(g_copy); }
+			else rs::Log("hot reload: the failed core could not be stopped safely and stays loaded (leaked on purpose)");
+			g_mod = nullptr; g_init = nullptr; g_shut = nullptr;
+			return false;
+		}
+		g_tick = tick;
 		return true;
 	}
 
@@ -108,18 +96,20 @@ namespace
 	{
 		rs::Log("hot reload: reloading (%s)", why);
 		const DWORD tStart = GetTickCount();
-		rs::HandOff h{};
-		bool haveHand = false;
 		if (g_mod) {
 			g_tick = nullptr;   // stop driving the old core
+			rs::HandOff h{};
 			const bool quiet = g_shut && g_shut(&h);
-			haveHand = quiet;
-			if (quiet) { FreeLibrary(g_mod); DeleteFileW(g_copy); }
+			if (quiet) {
+				if (g_havePending) rs::ReleaseHandOff(g_pending);   // cannot happen while a core is loaded; never overwrite references
+				g_pending = h; g_havePending = true;
+				FreeLibrary(g_mod); DeleteFileW(g_copy);
+			}
 			else rs::Log("hot reload: old core could not be stopped safely and stays loaded (leaked on purpose)");
 			g_mod = nullptr; g_init = nullptr; g_shut = nullptr;
 		}
 		const DWORD tStopped = GetTickCount();
-		if (!LoadCore(haveHand ? &h : nullptr)) g_lastFail = GetTickCount();
+		if (!LoadCore(g_havePending ? &g_pending : nullptr)) g_lastFail = GetTickCount();
 		rs::Log("hot reload: took %lu ms to stop the old core and %lu ms to load and start the new one", tStopped - tStart, GetTickCount() - tStopped);
 	}
 
@@ -164,8 +154,7 @@ extern "C" __declspec(dllexport) bool SFSEPlugin_Load(const void* sfse)
 	DeleteStaleCopies();
 	if (!LoadCore(nullptr)) g_lastFail = GetTickCount();
 	if (sfse) {
-		auto* i = static_cast<const SFSEInterface*>(sfse);
-		auto* t = static_cast<SFSETaskInterface*>(i->QueryInterface ? i->QueryInterface(4) : nullptr);
+		auto* t = rs::sfse::TaskInterface(sfse);
 		if (t && t->AddPermanentTask) t->AddPermanentTask(&g_task);
 		else rs::Log("hot reload: no SFSE task interface, the core will not be ticked");
 	}

@@ -1,5 +1,5 @@
 # When something is merged (pushed) to the main branch: build the plugin, zip it, publish a GitHub release and upload the zip to Nexus Mods
-# (the upload lives in nexus-upload.yml). Only when the version in src/main.cpp went up: a merge that keeps the version (a documentation change, for
+# (the upload lives in nexus-upload.yml). Only when the version in the VERSION file went up: a merge that keeps the version (a documentation change, for
 # example, which the pull request version check lets through) does nothing here, so it cannot publish a duplicate release or file.
 # Run manually (Actions tab > Release > Run workflow): builds and uploads to Nexus Mods only, no GitHub release, whatever the version is.
 name: Release
@@ -17,12 +17,13 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  # Is there a new version to publish? Compares a.b.c in src/main.cpp with the one before this push. When the earlier commit cannot be read (a new branch, a forced push)
+  # Is there a new version to publish? Compares a.b.c in the VERSION file with the one before this push (revisions from before VERSION existed are read from Pack(a, b, c, d) in src/main.cpp; see .github/scripts/version.sh). When the earlier commit cannot be read (a new branch, a forced push)
   # the answer is yes, so a release is never silently skipped for a reason other than "the version did not go up".
   gate:
     runs-on: ubuntu-latest
     outputs:
       release: ${{ steps.gate.outputs.release }}
+      version: ${{ steps.gate.outputs.version }}
     steps:
       - name: Check out the repo
         uses: actions/checkout@v7
@@ -35,18 +36,34 @@ jobs:
           EVENT: ${{ github.event_name }}
           BEFORE: ${{ github.event.before }}
         run: |
-          read_version() { sed -nE 's/.*Pack\( *([0-9]+), *([0-9]+), *([0-9]+), *[0-9]+ *\).*/\1.\2.\3/p' | head -n 1; }
+          . .github/scripts/version.sh
           release=true
+          new="$(version_now)"
+          if [ -z "$new" ]; then echo "::error::Could not find the version: the VERSION file must hold one line like 1.2.0"; exit 1; fi
           if [ "$EVENT" = "push" ]; then
-            new="$(read_version < src/main.cpp)"
             old=""
-            if git cat-file -e "${BEFORE}^{commit}" 2>/dev/null; then old="$(git show "${BEFORE}:src/main.cpp" | read_version)"; fi
-            if [ -z "$new" ]; then echo "::error::Could not find the version in src/main.cpp"; exit 1; fi
+            if git cat-file -e "${BEFORE}^{commit}" 2>/dev/null; then old="$(version_at "${BEFORE}")"; fi
             if [ -n "$old" ] && { [ "$new" = "$old" ] || [ "$(printf '%s\n%s\n' "$old" "$new" | sort -V | tail -n 1)" != "$new" ]; }; then release=false; fi
             echo "Version before this push: ${old:-unknown}, now: $new"
           fi
           if [ "$release" = true ]; then echo "::notice title=Release::Publishing."; else echo "::notice title=Release::The version did not go up (${old} -> ${new}): nothing is published."; fi
           echo "release=$release" >> "$GITHUB_OUTPUT"
+          echo "version=$new" >> "$GITHUB_OUTPUT"
+
+      # The release note for this version (release-notes/<version>.md) is required: a release without one would have no notes on GitHub or Nexus Mods. Checking it here fails the run before
+      # the Windows build starts. The check also writes the texts that are published (GitHub release body, Nexus description and changelog); the later jobs download them.
+      - name: Check and export the release notes
+        if: steps.gate.outputs.release == 'true'
+        run: bash .github/scripts/check-release-notes.sh --version "${{ steps.gate.outputs.version }}" --export-to release-notes-out
+
+      - name: Keep the release notes
+        if: steps.gate.outputs.release == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-notes
+          path: release-notes-out/
+          if-no-files-found: error
+          retention-days: 7
 
   release:
     needs: gate
@@ -68,14 +85,13 @@ jobs:
           git clone https://github.com/TsudaKageyu/minhook.git ..\deps\minhook
           git -C ..\deps\minhook checkout 1e2fe86
 
-      # Version comes from Pack(a, b, c, d) in src/main.cpp (a.b.c).
+      # The version is the one line in the VERSION file (a.b.c).
       - name: Read the plugin version
         id: ver
         shell: pwsh
         run: |
-          $m = [regex]::Match((Get-Content src\main.cpp -Raw), 'Pack\(\s*(\d+),\s*(\d+),\s*(\d+),\s*\d+\s*\),')
-          if (-not $m.Success) { throw "Could not find the version in src/main.cpp" }
-          $v = "$($m.Groups[1].Value).$($m.Groups[2].Value).$($m.Groups[3].Value)"
+          $v = (Get-Content VERSION -Raw).Trim()
+          if ($v -notmatch '^\d+\.\d+\.\d+$') { throw "The VERSION file must hold one version like 1.2.0 (found '$v')" }
           # first release of a version gets the plain tag; later merges with the same version get a build number
           git fetch --tags --quiet
           $tag = "v$v"
@@ -84,8 +100,14 @@ jobs:
           "tag=$tag" >> $env:GITHUB_OUTPUT
 
       - name: Build and package
-        shell: pwsh
-        run: ./package.ps1 -Version "${{ steps.ver.outputs.version }}"
+        shell: bash
+        run: bash .github/scripts/package.sh --version "${{ steps.ver.outputs.version }}"
+
+      - name: Get the release notes
+        uses: actions/download-artifact@v8
+        with:
+          name: release-notes
+          path: release-notes-out
 
       - name: Publish the release
         if: github.event_name == 'push'
@@ -95,7 +117,7 @@ jobs:
         run: |
           $tag = "${{ steps.ver.outputs.tag }}"
           $zip = "dist\OutpostResourceMap-${{ steps.ver.outputs.version }}.zip"
-          gh release create $tag $zip --target "${{ github.sha }}" --title "Outpost Resource Map $tag" --generate-notes
+          gh release create $tag $zip --target "${{ github.sha }}" --title "Outpost Resource Map $tag" --notes-file release-notes-out/github.md
 
       # hand the zip to the Nexus upload job
       - name: Keep the zip for the Nexus Mods upload
@@ -112,4 +134,5 @@ jobs:
     with:
       version: ${{ needs.release.outputs.version }}
       artifact: plugin-zip
+      notes-artifact: release-notes
     secrets: inherit   # NEXUSMODS_API_KEY

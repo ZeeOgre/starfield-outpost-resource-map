@@ -1,0 +1,26 @@
+---
+name: release-notes
+description: Write, revise or check the release note (release-notes/<version>.md) of Outpost Resource Map. Use when the user asks for release notes, a changelog, or says a pull request fails the "Release notes present" check.
+---
+
+# Release notes
+
+The release note of a version lives in `release-notes/<version>.md`. The release workflows publish it as the GitHub release body and as the Nexus Mods changelog, and a pull request
+that changes more than documentation cannot merge without one.
+
+**The single source of truth for how to write the note is `.ai/RELEASE-NOTES.md`.** Read it first and follow it exactly (audience, what goes in, what stays out, style limits, the
+file format, examples). Do not keep a second copy of those rules here: when the user wants the writing tuned, they edit that file.
+
+## Write a new note
+1. Find the version: the one line in the `VERSION` file at the repository root (`a.b.c`).
+2. Fastest: run `powershell -ExecutionPolicy Bypass -File scripts/new-release-notes.ps1` (add `-Hint "..."` for advice that only applies to this release, `-Force` to replace an existing note, `-ShowPrompt` to see what the AI is given).
+3. Or write it yourself in this session: read `git log --no-merges <previous release tag>..HEAD` (the previous tag is the newest `v*` tag below this version) and the changes to `release/settings.ini` and `release/controls.ini`, then write `release-notes/<version>.md` in the format from `.ai/RELEASE-NOTES.md`. Only describe what the commits actually show.
+4. Check it: `bash .github/scripts/check-release-notes.sh --version <version>` must print that the note is valid (it is the same check the pull request runs).
+5. Show the user the note and let them edit it before it is committed.
+
+## Revise a note
+Edit `release-notes/<version>.md` in place, keep the front matter (`version:` and `summary:`), and run the check again. The summary becomes the Nexus file description and must stay
+under 255 characters.
+
+## Tune how the notes are written
+Edit `.ai/RELEASE-NOTES.md` (not this file), then regenerate with `scripts/new-release-notes.ps1 -Force` and compare. `-ShowPrompt` shows the whole prompt.

@@ -22,6 +22,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <memory>
 #include <mutex>
 #include <string>
 
@@ -41,6 +42,7 @@ namespace rs
 #define ORM_BUTTON_DATA "Shared.Components.ButtonControls.ButtonData.ButtonBaseData"
 #define ORM_EVENT_DATA "Shared.Components.ButtonControls.ButtonData.UserEventData"
 
+		constexpr DWORD kPromptTextRefreshMs = 16;   // over a map prompt the game rewrites the Resources button's key cap itself: ours is written back every frame, only while the prompt is up
 		constexpr DWORD kTextRefreshMs = 250;   // the game rewrites button texts when it refreshes its panels and bars; texts cannot be read back, so ours are written again regularly
 		constexpr int kFaultLimit = 3;   // guarded calls that may fault before the feature stops for the session
 
@@ -49,18 +51,25 @@ namespace rs
 
 		ShouldHandleFn g_origShould = nullptr;
 		MenuTickFn g_origTick = nullptr;
-		void* g_scannerVtable = nullptr;           // the scanner menu's vtable: how the per-frame hook recognizes it
+		std::atomic<void*> g_scannerVtable{ nullptr };           // the scanner menu's vtable: how the per-frame hook recognizes it
 		std::mutex g_lock;                         // the movies are not thread safe: the map frame and the scanner tick take turns
 		std::atomic<bool> g_ready{ false };
 		std::atomic<bool> g_failed{ false };       // the feature is off until the game restarts
 		std::atomic<unsigned> g_mapHover{ 0 };      // bit i: the mouse is over our hint i on the Surface Map's bar (clicks there are ours, and must not reach the map)
 		std::atomic<bool> g_buttonLive{ false };   // the Resources button is showing on the Surface Map (clicks over it are ours)
-		HWND g_wnd = nullptr;
+		std::atomic<HWND> g_wnd{ nullptr };         // read from the input filter thread and the map thread
+		std::atomic<DWORD> g_wndTry{ 0 };           // last FindWindowW (a missing window is looked for at most every 500 ms)
 
 		HWND GameWindow()
 		{
-			if (!g_wnd || !IsWindow(g_wnd)) g_wnd = FindWindowW(L"Starfield", nullptr);
-			return g_wnd;
+			HWND w = g_wnd.load(std::memory_order_relaxed);
+			if (w && IsWindow(w)) return w;
+			const DWORD now = GetTickCount();
+			if (now - g_wndTry.load(std::memory_order_relaxed) < 500) return nullptr;
+			g_wndTry.store(now, std::memory_order_relaxed);
+			w = FindWindowW(L"Starfield", nullptr);
+			g_wnd.store(w, std::memory_order_relaxed);
+			return w;
 		}
 
 		void Fail(const char* what)
@@ -119,8 +128,8 @@ namespace rs
 		{
 			const Keys& k = GetKeys();
 			std::uint64_t h = 14695981039346656037ull;
-			for (int vk : { k.panel, k.miniMap, k.cycle }) Mix(h, static_cast<std::uint64_t>(vk));
-			for (const PadBind* b : { &k.pad.panel, &k.pad.miniMap, &k.pad.cycle, &k.pad.surface }) { Mix(h, b->buttons); Mix(h, b->lt); Mix(h, b->rt); }
+			for (int vk : { k.panel, k.miniMap, k.cycle, k.biome, k.coordinates }) Mix(h, static_cast<std::uint64_t>(vk));
+			for (PadBind PadKeys::* m : kPadBinds) { const PadBind& b = k.pad.*m; Mix(h, b.buttons); Mix(h, b.lt); Mix(h, b.rt); }
 			Mix(h, k.pad.enabled); Mix(h, k.pad.playStationNames); Mix(h, padMode);
 			return h;
 		}
@@ -220,9 +229,24 @@ namespace rs
 			if (phase == PadSurfacePhase::Completed || s.padFinishing) return;   // the finish plays
 
 			const bool held = hold.Num("Held", 0) > 0.5;
-			if (held && frame >= kHoldFirst && frame <= kHoldLast) s.mouseSawHeld = true;
-			if (s.mouseSawHeld && !held && frame > kHoldLast) { s.mouseSawHeld = false; s.mouseWaitIdle = true; OverlayToggleSurface(); }   // holding the mouse button repeats the hold: toggle once
-			if (!held && frame <= kIdleFrame) s.mouseWaitIdle = false;
+			// The mouse, read every frame (either button: they may be swapped). The low bit says a button went down since the last read, so a quick release and press between two frames is seen too.
+			const SHORT mouseLeft = GetAsyncKeyState(VK_LBUTTON), mouseRight = GetAsyncKeyState(VK_RBUTTON);
+			const bool mouseDown = ((mouseLeft | mouseRight) & 0x8000) != 0, mousePressed = ((mouseLeft | mouseRight) & 1) != 0;
+			// A new press after the toggle is a new hold, not the repeat of the one that just toggled: it must be able to arm again at once (release and press right away).
+			if (s.mouseWaitIdle && mousePressed) { s.mouseWaitIdle = false; s.mouseSawHeld = false; }
+			if (held && !s.mouseWaitIdle && frame >= kHoldFirst && frame <= kHoldLast) s.mouseSawHeld = true;   // a repeated hold while the button stays down does not arm another toggle
+			if (s.mouseSawHeld && !held && frame > kHoldLast) { s.mouseSawHeld = false; s.mouseWaitIdle = true; OverlayToggleSurface(); GetAsyncKeyState(VK_LBUTTON); GetAsyncKeyState(VK_RBUTTON); }   // the reads drop the press that made this hold   // holding the mouse button repeats the hold: toggle once
+			// The toggle ends on frame 40 (full gold), above the idle frame, so the flag cannot wait for frame 20 alone: with the squares switched on or off the button rests on 40
+			// (the correction below only runs once the flag is clear). It clears when the button is not held and either back at idle or the mouse button is up. While a button stays down
+			// a held mouse repeats the hold, and that must not toggle a second time.
+			if (s.mouseWaitIdle && !held && (frame <= kIdleFrame || !mouseDown)) s.mouseWaitIdle = false;
+			{
+				static int lastFrame = -2; static bool lastHeld = false, lastWait = false, lastSaw = false, lastDown = false;
+				if (VerboseLogsEnabled() && (frame != lastFrame || held != lastHeld || s.mouseWaitIdle != lastWait || s.mouseSawHeld != lastSaw || mouseDown != lastDown)) {
+					RS_VERBOSE_LOG("resources button: frame=%d held=%d waitIdle=%d sawHeld=%d mouseDown=%d squares=%d", frame, held, s.mouseWaitIdle, s.mouseSawHeld, mouseDown, OverlaySurfaceOn());
+					lastFrame = frame; lastHeld = held; lastWait = s.mouseWaitIdle; lastSaw = s.mouseSawHeld; lastDown = mouseDown;
+				}
+			}
 			if (s.mouseWaitIdle || held || s.mouseSawHeld) return;
 			if (frame == kIdleFrame || frame == kFullFrame) stopAt(OverlaySurfaceOn() ? kFullFrame : kIdleFrame);   // only the two rest frames are swapped; the game's own animations in between are left alone
 		}
@@ -234,8 +258,10 @@ namespace rs
 		// whenever the mouse wheel zooms), found by instance name. The game rebuilds its button list whenever its state changes (the scanner: what you look at; the map:
 		// the screen), which drops ours from the bar's manager: the manager's button count is checked every frame and ours are registered again when it differs.
 		struct Hint { const char* name; const char* label; };
-		constexpr int kHintCount = 3;
-		constexpr Hint kHints[kHintCount] = { { "ORM_Panel", "OUTPOST PANEL" }, { "ORM_Mini", "MINI MAP" }, { "ORM_Cycle", "CYCLE RESOURCES" } };
+		constexpr int kHintCount = 5;
+		constexpr int kMaxManagedButtons = 32; // Surface Map observed with 18 entries including our hints
+		constexpr Hint kHints[kHintCount] = { { "ORM_Panel", "OUTPOST PANEL" }, { "ORM_Mini", "MINI MAP" }, { "ORM_Cycle", "CYCLE RESOURCES" },
+			{ "ORM_Biomes", "BIOMES" }, { "ORM_Angles", "LAT/LON" } };
 
 		struct BarSpec
 		{
@@ -245,7 +271,7 @@ namespace rs
 			bool onMap;           // the Surface Map's bar: the cycle button's controller cap is the Surface Map button (LB), not the gameplay one
 		};
 		constexpr BarSpec kScannerBar{ "ButtonBar_mc", "ButtonBar_mc.MyButtonManager", 0x7, false };
-		constexpr BarSpec kMapBar{ "ButtonHintBar_mc.HintBar_mc", "ButtonHintBar_mc.HintBar_mc.MyButtonManager", 0x4, true };
+		constexpr BarSpec kMapBar{ "ButtonHintBar_mc.HintBar_mc", "ButtonHintBar_mc.HintBar_mc.MyButtonManager", 0x1c, true };
 
 		struct BarState
 		{
@@ -257,12 +283,29 @@ namespace rs
 			unsigned hover = 0;         // bit i: the mouse is over our hint i (its gray background is shown)
 			int failures = 0;
 			int logged = 0;
+			int orderLogBudget = 5;     // "putting the buttons in order failed" lines still allowed
+			// the cost of each frame is kept small: the device, the hover state and the background fit are looked at on a timer, not every frame
+			DWORD tRebuild = 0;         // last time ours were registered again (a rebuild is at most every kMinRebuildMs)
+			DWORD tWindow = 0;          // start of the window rebuilds are counted in
+			int rebuilds = 0;
+			DWORD tBlocked = 0;         // no rebuild before this tick (a storm: the game rebuilds its list every frame, so keeping up would cost every frame)
+			bool blocked = false;
+			bool stormLogged = false;
+			DWORD tPad = 0;
+			bool padMode = false;
+			DWORD tHover = 0;
+			DWORD tFit = 0;
 		};
 		BarState g_scannerBar, g_mapBar;
 
 		void HintCaps(const BarSpec& spec, int i, std::string& pc, std::string& pad)
 		{
 			const Keys& k = GetKeys();
+			if (i >= 3) {
+				pc = PcCap(i == 3 ? k.biome : k.coordinates);
+				pad = "-";
+				return;
+			}
 			pc = PcCap(i == 0 ? k.panel : i == 1 ? k.miniMap : k.cycle);
 			const PadBind& bind = i == 0 ? k.pad.panel : i == 1 ? k.pad.miniMap : (spec.onMap ? k.pad.surface : k.pad.cycle);
 			pad = k.pad.enabled ? PadCap(bind) : std::string("-");
@@ -309,7 +352,7 @@ namespace rs
 		{
 			unsigned mask = 0;
 			const int n = ManagedButtons(menu, spec);
-			for (int index = 0; index < n && index < 32; ++index) {
+			for (int index = 0; index < n && index < kMaxManagedButtons; ++index) {
 				Ref item;
 				if (!item.Resolve(menu, spec.manager) || !item.Item("GetButtonByIndex", index)) continue;
 				const int hint = OurHint(item);
@@ -359,13 +402,15 @@ namespace rs
 		// throws inside the game's script engine and the array itself is private), and moving the clips after the layout flickers: the game lays the bar out again every few frames. So the list
 		// is emptied (ClearButtons) and the same clips are added again through the bar's AddButton: [the game's buttons but the last, ours, the game's last]. The clips keep their data, nothing is
 		// created. Done each time the list was rebuilt. Returns true when it changed the list.
-		bool ComposeOrder(void* menu, const BarSpec& spec, unsigned wanted)
+		bool ComposeOrder(void* menu, const BarSpec& spec, unsigned wanted, int& logBudget)
 		{
 			const int n = ManagedButtons(menu, spec);
-			Ref items[16];
-			if (n < 2 || n > 16) return false;
-			int order[16], games = 0, mine = 0, lastGame = -1, k = 0;
-			bool isMine[16];
+			if (n < 2 || n > kMaxManagedButtons) return false;
+			// Managed refs must keep their original addresses across ClearButtons and AddButton: they live on the heap (a Ref is about 0.5 KB, so 32 of them are too much for
+			// the game's stack) and are never moved. Only reached when the game rebuilt its list, so one allocation there is fine.
+			const std::unique_ptr<Ref[]> items = std::make_unique<Ref[]>(static_cast<size_t>(n));
+			int order[kMaxManagedButtons], games = 0, mine = 0, lastGame = -1, k = 0;
+			bool isMine[kMaxManagedButtons];
 			for (int index = 0; index < n; ++index) {
 				if (!items[index].Resolve(menu, spec.manager) || !items[index].Item("GetButtonByIndex", index)) return false;
 				isMine[index] = OurHint(items[index]) >= 0;
@@ -382,8 +427,14 @@ namespace rs
 			if (!manager.Resolve(menu, spec.manager) || !bar.Resolve(menu, spec.bar) || !manager.Call("ClearButtons")) return false;
 			bool ok = true;
 			for (int j = 0; j < k; ++j) { const Value arg = items[order[j]].Current(); ok = bar.Call("AddButton", &arg, 1) && ok; }   // a copy of a managed value is fine as an argument: the game only reads it
-			if (!ok) Log("menu ui: %s bar: putting the buttons in order failed (%d buttons now, was %d)", spec.onMap ? "map" : "scanner", ManagedButtons(menu, spec), n);
+			if (!ok && logBudget > 0) { --logBudget; Log("menu ui: %s bar: putting the buttons in order failed (%d buttons now, was %d)", spec.onMap ? "map" : "scanner", ManagedButtons(menu, spec), n); }
 			return true;
+		}
+
+		void RefreshBar(void* menu, const BarSpec& spec)
+		{
+			Ref bar;
+			if (bar.Resolve(menu, spec.bar)) bar.Call("RefreshButtons");
 		}
 
 		// The gray hover background of the game's hint buttons starts 2.0 left of the label, ends 1.9 right of the key cap, is 40 high and 2.0 above the cap (measured
@@ -410,21 +461,22 @@ namespace rs
 		}
 
 		// The key caps are texts of the game's button clip; its PC cap or its controller cap is shown, depending on the last input device.
-		bool SetBarCaps(void* menu, const BarSpec& spec, unsigned wanted, bool padMode)   // true when a button changed its width
+		bool SetBarCaps(void* menu, const BarSpec& spec, unsigned wanted, bool padMode, bool fit)   // true when a button changed its width (only checked when `fit`: the background fit costs most of the calls)
 		{
 			bool widths = false;
 			for (int i = 0; i < kHintCount; ++i) {
 				if (!(wanted >> i & 1)) continue;
 				std::string pc, pad;
 				HintCaps(spec, i, pc, pad);
+				const bool showPad = padMode && i < 3;
 				Ref pcText, padText, pcClip, padClip;
 				// the cap clips have a SetText of their own that also sizes the key box to the text; writing into their text field leaves the box as it was
 				const Value pcArg = Value::String(pc.c_str()), padArg = Value::String(pad.c_str());
 				if (OpenHint(pcText, menu, spec, i, "PCButton_mc.ButtonInstance_mc")) pcText.Call("SetText", &pcArg, 1);
 				if (OpenHint(padText, menu, spec, i, "ConsoleButton_mc.ButtonInstance_mc")) padText.Call("SetText", &padArg, 1);
-				if (OpenHint(pcClip, menu, spec, i, "PCButton_mc")) pcClip.SetBool("visible", !padMode);
-				if (OpenHint(padClip, menu, spec, i, "ConsoleButton_mc")) padClip.SetBool("visible", padMode);
-				widths = FitBackground(menu, spec, i, padMode) || widths;
+				if (OpenHint(pcClip, menu, spec, i, "PCButton_mc")) pcClip.SetBool("visible", !showPad);
+				if (OpenHint(padClip, menu, spec, i, "ConsoleButton_mc")) padClip.SetBool("visible", showPad);
+				if (fit) widths = FitBackground(menu, spec, i, showPad) || widths;
 			}
 			return widths;
 		}
@@ -432,9 +484,17 @@ namespace rs
 		// The bar tells every button when the mouse is over it (IsMouseOver), and the game's own buttons answer by fading their gray background in (alpha 0.6; measured on
 		// DATABASE). The class of a clip we make does not, so it is done here.
 		constexpr double kHoverAlpha = 0.6;
+		constexpr DWORD kHoverPollMs = 33;
+		constexpr DWORD kPadPollMs = 100;       // how often the last input device is read
+		constexpr DWORD kFitMs = 1000;          // the background is fitted again at least this often (and at once when a cap changed)
+		constexpr DWORD kMinRebuildMs = 100;    // our buttons are registered again at most this often per bar
+		constexpr int kStormRebuilds = 20;      // this many rebuilds within kStormWindowMs: the game rebuilds its list every frame
+		constexpr DWORD kStormWindowMs = 2000, kStormPauseMs = 5000;
 
-		void UpdateHover(void* menu, const BarSpec& spec, BarState& s)
+		void UpdateHover(void* menu, const BarSpec& spec, BarState& s, DWORD now)
 		{
+			if (now - s.tHover < kHoverPollMs) return;   // up to 3 game calls per button: a hover that follows within a few frames is enough
+			s.tHover = now;
 			for (int i = 0; i < kHintCount; ++i) {
 				if (!(s.wanted >> i & 1)) continue;
 				Ref clip;
@@ -452,33 +512,49 @@ namespace rs
 			if (s.menu != menu) { s = BarState{ menu }; s.wanted = WantedHints(spec); }
 			const int managed = ManagedButtons(menu, spec);
 			if (managed < 0) return;   // the bar is not built yet: next frame
+			const DWORD now = GetTickCount();
 
 			if (managed != s.expect) {   // the game rebuilt its list (or this is a new bar): ours are not in it
-				if (!RegisterHints(menu, spec, s.wanted, RegisteredHints(menu, spec))) {
-					if (++s.failures >= 5) Fail("adding the hint buttons failed repeatedly");
-					return;
+				if (s.blocked && static_cast<int>(now - s.tBlocked) < 0) return;   // a rebuild storm: left alone for a while
+				s.blocked = false;
+				if (now - s.tRebuild >= kMinRebuildMs) {   // not on every frame: a bar that is rebuilt each frame would cost a dozen calls per frame for nothing
+					s.tRebuild = now;
+					if (now - s.tWindow > kStormWindowMs) { s.tWindow = now; s.rebuilds = 0; }
+					if (++s.rebuilds > kStormRebuilds) {
+						s.blocked = true;
+						s.tBlocked = now + kStormPauseMs;
+						s.tWindow = now; s.rebuilds = 0;
+						if (!s.stormLogged) { s.stormLogged = true; Log("menu ui: the %s bar is rebuilt by the game again and again - our buttons are put back only every few seconds", spec.onMap ? "map" : "scanner"); }
+						return;
+					}
+					if (!RegisterHints(menu, spec, s.wanted, RegisteredHints(menu, spec))) {
+						if (++s.failures >= 5) Fail("adding the hint buttons failed repeatedly");
+						return;
+					}
+					s.failures = 0;
+					if (ComposeOrder(menu, spec, s.wanted, s.orderLogBudget)) RefreshBar(menu, spec);
+					s.expect = ManagedButtons(menu, spec);
+					s.sig = 0;
+					if (s.logged < 20) { ++s.logged; Log("menu ui: %s buttons registered (the bar now manages %d buttons)", spec.onMap ? "map" : "scanner", s.expect); }
 				}
-				s.failures = 0;
-				if (ComposeOrder(menu, spec, s.wanted)) { Ref bar; if (bar.Resolve(menu, spec.bar)) bar.Call("RefreshButtons"); }
-				s.expect = ManagedButtons(menu, spec);
-				s.sig = 0;
-				if (s.logged < 20) { ++s.logged; Log("menu ui: %s buttons registered (the bar now manages %d buttons)", spec.onMap ? "map" : "scanner", s.expect); }
 			}
-			const bool padMode = GameUsesController(menu);
+			if (now - s.tPad >= kPadPollMs || s.tPad == 0) { s.tPad = now; s.padMode = GameUsesController(menu); }   // the game's own device flag changes on a key press: a tenth of a second is soon enough
+			const bool padMode = s.padMode;
 			const std::uint64_t sig = CapsSignature(padMode);
-			const DWORD now = GetTickCount();
 			const bool capsChanged = sig != s.sig;
 			if (capsChanged || now - s.tCaps >= kTextRefreshMs) {
-				const bool widthsChanged = SetBarCaps(menu, spec, s.wanted, padMode);
+				const bool fit = capsChanged || now - s.tFit >= kFitMs;
+				const bool widthsChanged = SetBarCaps(menu, spec, s.wanted, padMode, fit);
 				s.sig = sig;
 				s.tCaps = now;
-				if (capsChanged || widthsChanged) { Ref bar; if (bar.Resolve(menu, spec.bar)) bar.Call("RefreshButtons"); }   // the buttons size their background from their texts
+				if (fit) s.tFit = now;
+				if (capsChanged || widthsChanged) RefreshBar(menu, spec);   // the buttons size their background from their texts
 			}
-			if (spec.onMap) UpdateHover(menu, spec, s);   // the scanner has no mouse cursor
+			if (spec.onMap) UpdateHover(menu, spec, s, now);   // the scanner has no mouse cursor
 		}
 
 		// true while any map menu exists (it opens over the scanner: leave the scanner's movie alone from then on); looked up at most every 50 ms
-		bool MapMenuExists()
+		bool MapMenuExists()   // called with g_lock held: the statics are only touched under it
 		{
 			static DWORD s_t = 0;
 			static bool s_exists = false;
@@ -490,9 +566,10 @@ namespace rs
 		// Runs right after the scanner menu's own per-frame function, on the thread the game ticks it on.
 		void ScannerTick(void* menu)
 		{
-			if (Unusable() || SurfaceMapOpen() || MapMenuExists()) return;
+			if (Unusable() || SurfaceMapOpen()) return;
 			std::unique_lock<std::mutex> lock(g_lock, std::try_to_lock);
 			if (!lock.owns_lock()) return;
+			if (MapMenuExists()) return;
 			const SlowLog slow("the scanner frame", g_slowScanner);
 			ServiceBar(menu, kScannerBar, g_scannerBar);
 		}
@@ -500,17 +577,21 @@ namespace rs
 		// ===============================================================================================================================================
 		// Hooks
 		// ===============================================================================================================================================
-		// A left click on our hint button of the Surface Map's bar does what its key does (the cycle hint is the only one there); the click itself is refused in HookShouldHandle.
+		// A left click on our hint button of the Surface Map's bar does what its key does; the click itself is refused in HookShouldHandle.
 		void MapHintClick(unsigned hover)
 		{
 			static bool s_down = false;
 			const HWND wnd = GameWindow();
 			const bool down = wnd && GetForegroundWindow() == wnd && (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
-			if (down && !s_down && (hover >> 2 & 1)) MapCycleFilter();
+			if (down && !s_down) {
+				if (hover & (1u << 2)) MapCycleFilter();
+				else if (hover & (1u << 3)) QueueMapFeature(MapFeature::Biomes);
+				else if (hover & (1u << 4)) QueueMapFeature(MapFeature::Coordinates);
+			}
 			s_down = down;
 		}
 
-		// True when the cursor is over the Resources button or the map's hint bar (the game's UI scales with the window height and is anchored at the left).
+		// True when the cursor is over the Resources button or the map's hint bar (the game's UI is a 16:9 area centered on the screen that scales with the window height).
 		bool OverButton()
 		{
 			const HWND wnd = GameWindow();
@@ -518,9 +599,11 @@ namespace rs
 			POINT pt{};
 			if (!wnd || !GetClientRect(wnd, &rc) || !GetCursorPos(&pt) || !ScreenToClient(wnd, &pt) || rc.bottom <= 0) return false;
 			const float h = static_cast<float>(rc.bottom);
-			const bool resourcesButton = pt.x >= 0.1208f * h && pt.x <= 0.417f * h && pt.y >= 0.6556f * h && pt.y <= 0.7326f * h;
+			const float uiW = std::min(static_cast<float>(rc.right), h * 16.f / 9.f), left = (static_cast<float>(rc.right) - uiW) * 0.5f;   // on a wider screen the menus sit between side bars
+			const float x = static_cast<float>(pt.x) - left;
+			const bool resourcesButton = x >= 0.1208f * h && x <= 0.417f * h && pt.y >= 0.6556f * h && pt.y <= 0.7326f * h;
 			// the map's hint bar (its buttons are drawn between 92 % and 95.5 % of the height, from 43 % of the width on): a click on one of its buttons must not place a marker either
-			const bool hintBar = pt.y >= 0.915f * h && pt.y <= 0.965f * h && pt.x >= 0.40f * static_cast<float>(rc.right);
+			const bool hintBar = pt.y >= 0.915f * h && pt.y <= 0.965f * h && x >= 0.40f * uiW;
 			return resourcesButton || hintBar;
 		}
 
@@ -550,14 +633,19 @@ namespace rs
 			const bool result = g_origTick(self);
 			if (!g_stopping && self) {
 				void* const vtable = *reinterpret_cast<void**>(self);
-				if (vtable == g_scannerVtable) ScannerTick(self);
+				if (vtable == g_scannerVtable.load(std::memory_order_relaxed)) ScannerTick(self);
 			}
 			return result;
 		}
 
 		bool Hook(std::uintptr_t target, void* detour, void** original)
 		{
-			return MH_CreateHook(reinterpret_cast<void*>(target), detour, original) == MH_OK && MH_EnableHook(reinterpret_cast<void*>(target)) == MH_OK;
+			MH_STATUS st = MH_CreateHook(reinterpret_cast<void*>(target), detour, original);
+			// a restart of the same module finds its earlier hook still created: fine as long as we still hold the trampoline it gave us
+			if (st == MH_ERROR_ALREADY_CREATED && *original) st = MH_OK;
+			if (st != MH_OK) return false;
+			st = MH_EnableHook(reinterpret_cast<void*>(target));
+			return st == MH_OK || st == MH_ERROR_ENABLED;
 		}
 
 		bool ReadSlot(std::uintptr_t vtable, int slot, std::uintptr_t& out)
@@ -583,13 +671,13 @@ namespace rs
 		// the scanner menu's per-frame function
 		const int sn = addr::FindAllVtablesByRtti(".?AVMonocleMenu@@", vt, 16);
 		std::uintptr_t tick = 0;
-		for (int i = 0; i < sn && !tick; ++i) if (vt[i].offset == 0 && ReadSlot(vt[i].vtable, 9, tick)) g_scannerVtable = reinterpret_cast<void*>(vt[i].vtable);
+		for (int i = 0; i < sn && !tick; ++i) if (vt[i].offset == 0 && ReadSlot(vt[i].vtable, 9, tick)) g_scannerVtable.store(reinterpret_cast<void*>(vt[i].vtable));
 		if (!tick || !Hook(tick, reinterpret_cast<void*>(&HookScannerTick), reinterpret_cast<void**>(&g_origTick))) {
-			g_scannerVtable = nullptr;
+			g_scannerVtable.store(nullptr);
 			Log("menu ui: the scanner's per-frame function could not be hooked - no scanner hint buttons");
 		}
 		g_ready = true;
-		Log("menu ui: ready (map click filter%s)", g_scannerVtable ? ", scanner hint buttons" : "");
+		Log("menu ui: ready (map click filter%s)", g_scannerVtable.load() ? ", scanner hint buttons" : "");
 		return true;
 	}
 
@@ -598,11 +686,26 @@ namespace rs
 	void MenuUiStop()
 	{
 		g_ready = false;
+		g_buttonLive = false;
+		g_mapHover = 0;
+		{
+			// frames only try_lock, so this never waits on the game: it only makes sure none is half way through our state
+			std::lock_guard<std::mutex> lock(g_lock);
+			g_map = MapState{};
+			g_mapBar = BarState{};
+			g_scannerBar = BarState{};
+			g_scannerVtable.store(nullptr);   // the scanner hook (if it stays installed) then passes every call through; Install finds the vtable again
+			g_slowMap = g_slowScanner = 0;
+		}
+		g_wnd.store(nullptr);
+		g_wndTry.store(0);
+		// g_origShould / g_origTick are kept: a restart that finds its hooks still created (MH_ERROR_ALREADY_CREATED) needs the trampolines. g_failed and the fault count are
+		// kept too: they describe the game's movies, not this run.
 	}
 
 	void MenuUiMapFrame()
 	{
-		if (Unusable()) return;
+		if (Unusable()) { g_buttonLive = false; g_mapHover = 0; return; }   // the click filter and the overlay's own toggle must not wait for a button that is gone (no movie calls here)
 		std::unique_lock<std::mutex> lock(g_lock, std::try_to_lock);
 		if (!lock.owns_lock()) return;
 		const SlowLog slow("the Surface Map frame", g_slowMap);
@@ -617,6 +720,8 @@ namespace rs
 		if (!s.menu) { g_buttonLive = false; g_mapHover = 0; return; }
 		if (OverlayMapPromptOpen()) {   // a prompt is over the map (fast travel, the marker): the Resources button and clicks are left alone, but the game rebuilds its hint bar for the prompt: ours is kept in order
 			g_buttonLive = false; g_mapHover = 0;
+			// The prompt makes the game rewrite the panel texts too (our key cap F1 turns into its own R): write ours again every frame while it is up (a slower refresh shows the R), though the button is not live.
+			if (s.applied && now - s.tTexts >= kPromptTextRefreshMs) { s.tTexts = now; SetMapTexts(s.menu); }
 			ServiceBar(s.menu, kMapBar, g_mapBar);
 			return;
 		}

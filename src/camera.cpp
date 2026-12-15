@@ -31,6 +31,9 @@ namespace rs
 		std::uintptr_t g_slot = 0;      // address of the PlayerCamera pointer
 		std::uintptr_t g_vt = 0;        // NiCamera vtable
 		std::uintptr_t g_cam = 0;       // cached NiCamera
+		std::uintptr_t g_camParent = 0; // the node the camera hangs from (it may sit below the root, so this is not always the root)
+		std::uintptr_t g_camRoot = 0;   // the camera root it was found under
+		std::uintptr_t g_loggedCam = 0; // last camera announced in the log
 		int            g_childOff = -1; // offset of the child pointer array inside an NiNode, once found
 		bool           g_failLogged = false;
 		DWORD          g_nextFind = 0;
@@ -90,7 +93,7 @@ namespace rs
 		}
 
 		// Breadth-first walk below `root` (at most kMaxNodes nodes, three levels) for an object with the NiCamera vtable.
-		std::uintptr_t FindCamera(std::uintptr_t root)
+		std::uintptr_t FindCamera(std::uintptr_t root, std::uintptr_t& foundParent)
 		{
 			std::uintptr_t queue[kMaxNodes];
 			int depth[kMaxNodes];
@@ -105,17 +108,19 @@ namespace rs
 					std::uintptr_t c = 0, vt = 0, parent = 0;
 					if (!addr::ReadPtr(k.data + 8u * i, c) || !c) continue;
 					if (!Plausible(c) || !addr::ReadPtr(c + off::kNiParent, parent) || parent != node) continue;
-					if (addr::ReadPtr(c, vt) && vt == g_vt) return c;
+					if (addr::ReadPtr(c, vt) && vt == g_vt) { foundParent = node; return c; }
 					if (d < 2 && tail < kMaxNodes) { queue[tail] = c; depth[tail++] = d + 1; }
 				}
 			}
 			return 0;
 		}
 
+		// The camera is accepted while the root is unchanged and the camera still has its vtable and the parent it was found under. (Comparing the parent
+		// with the root itself would fail for a camera found one or two levels down, forcing a search and a log line every 250 ms.)
 		bool CameraStillValid(std::uintptr_t cam, std::uintptr_t root)
 		{
 			std::uintptr_t vt = 0, parent = 0;
-			return cam && addr::ReadPtr(cam, vt) && vt == g_vt && addr::ReadPtr(cam + off::kNiParent, parent) && parent == root;
+			return cam && root == g_camRoot && addr::ReadPtr(cam, vt) && vt == g_vt && addr::ReadPtr(cam + off::kNiParent, parent) && parent == g_camParent;
 		}
 
 		void Setup()
@@ -141,11 +146,16 @@ namespace rs
 			const DWORD now = GetTickCount();
 			if (now - g_nextFind < 250) return false;   // a failed search is retried at most four times a second
 			g_nextFind = now;
-			g_cam = FindCamera(root);
+			std::uintptr_t parent = 0;
+			g_cam = FindCamera(root, parent);
 			if (g_cam) {
-				char pcName[96], rootName[96];
-				addr::RttiNameOf(pc, pcName, sizeof(pcName)); addr::RttiNameOf(root, rootName, sizeof(rootName));
-				Log("camera: NiCamera %p under %s %p (player camera %s %p)", reinterpret_cast<void*>(g_cam), rootName, reinterpret_cast<void*>(root), pcName, reinterpret_cast<void*>(pc));
+				g_camParent = parent; g_camRoot = root;
+				if (g_cam != g_loggedCam) {   // a flapping camera is announced once, not on every re-find
+					g_loggedCam = g_cam;
+					char pcName[96], rootName[96];
+					addr::RttiNameOf(pc, pcName, sizeof(pcName)); addr::RttiNameOf(root, rootName, sizeof(rootName));
+					Log("camera: NiCamera %p under %s %p (player camera %s %p)", reinterpret_cast<void*>(g_cam), rootName, reinterpret_cast<void*>(root), pcName, reinterpret_cast<void*>(pc));
+				}
 				g_failLogged = false;
 			} else {
 					if (!g_failLogged) {

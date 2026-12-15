@@ -76,8 +76,8 @@ The Address Library has no entries for field offsets; they are validated at run 
 - Depth-buffer terrain heights (src/depthcap.cpp) are kept separately. The mod holds references to at most 10 depth textures (and 256 MB of video memory) so the game cannot free them while a readback is pending.
 
 ## Drawing the resource squares on the Surface Map (src/overlay.cpp, src/depthcap.cpp)
-- Each square is placed on the terrain with a height taken from the scene depth buffer (read back every ~66 ms while the view changes, once a second when still).
-  `TerrainHeightRobust` replaces a height that is more than 12 m off the median of its neighbours; the base circle also smooths its heights along the ring.
+- Each square is placed on the terrain with a height taken from the scene depth buffer (read back every ~66 ms while the view changes, every 400 ms initially and every three seconds once settled).
+  `TerrainHeightRobust` replaces a height that is more than 12 m off the median of its neighbours for resource squares. Surface rings require supported terrain samples and reject discontinuities before projection.
 - The game has no per-point terrain height function, so a square can only be placed where the Surface Map camera has seen the ground.
 - Squares are not depth-tested by the overlay, so a square with a slightly low height used to appear "inside" a hill as a stray dot. `DepthHidden` fixes that
   the way a renderer would: the newest depth capture is kept (`DepthView`, together with the view-projection it was rendered with); a square whose
@@ -86,12 +86,12 @@ The Address Library has no entries for field offsets; they are validated at run 
 - Tried and dropped: wider hole filling of the height grid, hiding a coarse square only once all its fine cells are scanned, rejecting cells whose depth
   samples disagree (rejected far too many valid cells on slopes), and only replacing a known height after a second reading.
 
-### Surface Map frame cost (what keeps it at full frame rate)
-- A still map costs almost nothing: the finished quads are kept (`s_quads`) and only rebuilt when the camera, the map data or (every 3 s) the depth capture changes.
+### Surface Map frame cost
+- The renderer retains finished quads until the view, map data or depth changes. Use overlay CPU and surface redraw summary to separate frame fence waits, UI work, submission and rebuilds. Actual FPS requires an in-game measurement.
 - While the view moves, a rebuild culls squares that are clearly off screen first, then looks up heights and tests visibility.
 - Level of detail follows the zoom: coarse squares (drawn as 2 x 2 pieces of 16 m, each with its own height and visibility test) from the 250 m scale-bar step up, fine squares closer in.
   The fine scan is paused while the coarse view is shown. Joining neighbouring squares into one quad only happens while they are narrower than 7 px.
-- Quads are written straight into the ImGui draw list (`PrimReserve` / `PrimWriteVtx`); `AddQuadFilled` would add an anti-aliasing fringe to every square.
+- RGBA8 terrain uses an instanced draw. Fallback quads are written straight into the ImGui draw list (`PrimReserve` / `PrimWriteVtx`); `AddQuadFilled` would add an anti-aliasing fringe to every square.
 - Tried and dropped: a height at each corner of a coarse square (the corners sit where heights are unreliable, so squares twisted into spikes).
 
 ### Data that arrives late (src/resources.cpp, `Layer::settling`)
@@ -160,9 +160,9 @@ Code: `src/scaleform.*` (guarded access to the movies) and `src/menuui.cpp` (the
   When the squares are on, the resting frame is set to 40 (gold), otherwise 20. The controller / keyboard hold parks the button on frame 10 and steps `HoldAnimClip_mc` through 2..27 by progress; on completion it plays the clip from 28 and the button from 31 (the game's own finish), and puts the clip back on frame 1.
 - **Clicks**: the map places a marker on any left click, including one on the panel. The map menu's `BSInputEventUser` base (+0x10, `ShouldHandleEvent` is slot 1) is hooked and mouse-button events over the button
   rectangle (planet-map position, scaled by the window height) are reported as not handled while the Surface Map is open. The button's own fill still works.
-- **Hint bar entry on the Surface Map**: the map's hint bar (`ButtonHintBar_mc.HintBar_mc`) is the same shared button bar class as the scanner's, so the "cycle resources" entry is a button of our own (same method as the scanner buttons below). The game's spare
+- **Hint bar entry on the Surface Map**: the map's hint bar (`ButtonHintBar_mc.HintBar_mc`) is the same shared button bar class as the scanner's, so Cycle Resources, Biomes and Lat/Lon are buttons of our own (same method as the scanner buttons below). The game's spare
   slots are not used: the `ZoomIn` slot flashes whenever the mouse wheel zooms, which made the cycle hint flash while scrolling.
-- **Scanner hint buttons** (and the map's cycle entry): the scanner's bar (`ButtonBar_mc`, class `MonocleButtonBar`, sealed: no extra members) has six `BasicButton` clips and no spare. We create a `BasicButton` (instance name `ORM_Panel` / `ORM_Mini` / `ORM_Cycle`)
+- **Scanner hint buttons** (and the map's three entries): the scanner's bar (`ButtonBar_mc`, class `MonocleButtonBar`, sealed: no extra members) has six `BasicButton` clips and no spare. We create a `BasicButton` (instance name `ORM_Panel` / `ORM_Mini` / `ORM_Cycle`)
   and a `Shared.Components.ButtonControls.ButtonData.ButtonBaseData`, call the bar's `addChild` and `AddButtonWithData`, then `RefreshButtons`. The game rebuilds its button list whenever the target changes
   (`UpdateButtonData`), which drops ours from the bar's manager: `MyButtonManager.NumButtons` is read every frame and our clips are registered again when it differs from what we left. Their key-caps are set from the bindings
   and the PC / console cap is chosen by the last input device.
@@ -200,3 +200,124 @@ Read-only helpers run with Node; they read the user's own Starfield install and 
   (the answers to "why does RemoveButton fail" and "why can the scanner not be closed"). Output goes to the screen: keep it, like extracted SWFs, out of the repository.
 - `fontglyphs.js <fonts.swf> <font name part> <out.png> [first glyph] [count]`: draws a font's glyphs in a grid (16 per row; `CELL` / `COLS` environment variables size it) and prints the characters in order.
 - `minidump-stack.js`: reads a crash dump (see `.ai/SCALEFORM.md`).
+
+## Displayed radius settings and beacon fallback
+
+Edit `Documents\My Games\Starfield\SFSE\OutpostResourceMap\settings.ini` and restart the game to configure the displayed rings:
+
+```ini
+miniMapInnerRing=0
+miniMapOuterRing=-1
+overlayInnerRing=0
+overlayOuterRing=-1
+miniMapZoom=-1
+```
+
+New installs use one green ring at the loaded outpost radius on each map. Existing INI values take precedence.
+For either ring, use 0 to hide it, -1 for the live radius, or a positive distance in metres.
+The plugin reads OutpostBuildAreaRadius (0x63FC5) from OutpostBeaconActivator (0x2C60E9), including loaded overrides.
+A matching radius is green. Other radii are yellow. If the read fails, automatic rings use 250 m in yellow.
+This reads the base record only. Placed-beacon modifiers and curve-backed values are unsupported.
+
+For example, set overlayInnerRing=150 and overlayOuterRing=400 for two Surface Map rings.
+The player panel follows the mini map settings. Build at the + follows the selected Surface Map point.
+Each report uses the smaller disk first. A resource found in both zones appears once, with its inner coverage.
+Only resources found exclusively between the circles appear below the Outer Radius divider.
+Percentages use the sampled part of each zone separately. A partial scan may change these results.
+Equal radii count once. Two zeros hide both rings and disable the corresponding area report.
+The scanner estimates coverage at sample points. Very large radii use wider spacing to bound work.
+The Surface Map uses the fine resource grid where available and the coarse grid elsewhere.
+
+The mini map is centered on the player. With miniMapZoom=-1 its half-width follows the largest enabled
+radius plus 100 m, capped at 600 m. A saved numeric zoom takes precedence.
+Surface Map rings follow validated terrain at a fixed horizontal distance from the cursor or map center.
+Short gaps are interpolated. With insufficient data, the whole affected ring stays flat.
+The settings save path preserves all five values when visibility or zoom changes. Key bindings remain in `controls.ini`.
+
+## Resolution diagnostics and transient depth candidates
+
+- At overlay startup and after a successful resize, logs report actual swapchain dimensions and label 3840x1440, 5120x1440, 3840x2160 and 5120x2160 target modes. Startup also reports backbuffer and client dimensions.
+- Depth creation diagnostics report observed candidate texture dimensions matching full, half or quarter dimensions of those targets. A texture-size match alone does not establish the active output mode or a successful capture.
+- Candidates allow dimensions from 640x360 through 8192x4320, with a 16 Mi-pixel ceiling, single sampling and the existing depth/stencil format checks. The existing held-texture count and memory budgets remain.
+- Almost-empty captures and candidates missing centre terrain depth are deferred for 1000ms instead of permanently rejected, allowing streaming terrain to arrive and other candidates to be tried. Camera-model mismatches still reject new candidates.
+- These are diagnostics and candidate/retry improvements, not evidence that an ultrawide rendering bug is fixed. None of the four target output modes was observed or validated during this change; no game runtime validation or tests were performed.
+
+### Native beacon read implementation and validation limits
+- SFSE revision 48535cc4306ab345252bf740c20a1c6194929b0e (0.2.21, Starfield 1.16.244) documents TESForm::GetFormByNumericID at RVA 0x5DE3B0 in sfse/GameForms.cpp. Reverse lookup in the installed format-5 versionlib-1-16-244-0.bin gives the unique ID 47401. The resolver gates this lookup to 1.16.244 and verifies that RVA before calling; other runtimes use the explicit fallback.
+- Lookup source: https://github.com/ianpatt/sfse/blob/48535cc4306ab345252bf740c20a1c6194929b0e/sfse/GameForms.cpp
+- CommonLibSF revision 9caec209f0a3662dbaa94baeeadc37b6aba7a42b documents BGSPropertySheet, BSTArray and BSTTuple3<TESForm*, TESForm*, SharedVal>. Its lookup ID 86125 is format 2, incompatible with our resolver, and must never be called through the format-5 database.
+- Source: https://github.com/Starfield-Reverse-Engineering/CommonLibSF/tree/9caec209f0a3662dbaa94baeeadc37b6aba7a42b/include/RE
+- The property component is located through the MSVC x64 RTTI base-class descriptors, rather than the stale TESObjectACTI field-offset comments. Reads validate returned form IDs/classes, non-virtual component metadata, array bounds, the exact AVIF pointer, no curve, a unique entry and a positive finite float. Faults fail closed.
+- xEdit's Starfield PRPS definition documents Actor Value, Value and optional Curve Table: https://github.com/TES5Edit/TES5Edit/blob/dev-4.1.5/Core/wbDefinitionsSF1.pas
+- Reads run every two seconds on the existing game-thread task; render code consumes a mutex-protected snapshot. Without a task tick, rendering keeps the explicit unavailable fallback. The area reports now follow the enabled radii.
+- The initial native reader built successfully, but the 12:11:48 user log reported a guarded read fault and both rings stayed yellow. Review identified the incompatible format-2 lookup ID; the corrected format-5 mapping requires a new runtime validation. Fault logs now identify the read stage. No automated tests were added or run.
+
+### User runtime observation, 2026-12-13
+- Startup at 12:00:55 reports swapchain/backbuffer/client all 5120x1440. At 12:01:38, transient 2560x720 candidates are deferred, then a 2560x720 buffer is accepted with 100% depth coverage and 100,614 height cells updated. At 12:03:33 another capture is accepted with 99% coverage. The user reports the map working in this run.
+- This validates capture initialization for that exact output/run; it does not prove all ultrawide modes are fixed. The earlier 5120x1409 session had no accepted capture and its cause is unresolved. The other target modes and resize recovery remain unverified.
+- This session predates the native beacon-radius reader; it is not validation of that reader.
+
+## Earlier standard depth preference (superseded by the windowed follow-up below)
+- Output presets (width x height): FHD/1080p 1920x1080, UW-FHD 2560x1080, QHD/WQHD/1440p 2560x1440, UW-QHD 3440x1440, UW-QHD+ 3840x1440, Dual QHD/DQHD 5120x1440, 4K UHD 3840x2160, 5K2K/WUHD 5120x2160, 5K 5120x2880, 6K 6016x3384 and 6144x3456, 8K UHD 7680x4320. These are preference names, not tested-mode claims.
+- Select the closest core preset by squared relative width/height distance (equivalently compare half dimensions). For output 5120x1409, actual half 2560x704.5 snaps to preferred standard depth 2560x720, from Dual QHD 5120x1440.
+- Try eligible textures at the standard half-size first. If missing/rejected/deferred, try actual half-size/padded textures, then other candidates. Keep a successful texture until invalidated; camera mismatch of a selected texture now defers it so fallback can run. Output-size changes invalidate selection and discard pending captures from the previous output generation.
+- Actual texture dimensions still define readback allocation/footprints and depth inversion; actual output dimensions still define projection. Rounding does not fabricate a texture, change the game resolution, rescale copied memory, or waive validation.
+- Log all eligible depth texture dimensions, chosen preset/preferred half-size and actual attempted texture. A throttled message identifies an empty tracked-texture pool. Existing 16 Mi-pixel and held-texture budgets remain: at 8K output the 3840x2160 half-size fits, but a full 8K depth texture exceeds the pixel cap and is excluded.
+- Native beacon read now observed succeeding at 150m (12:23:51) and 250m (12:27:28), with the expected colors. Fullscreen depth works at 5120x1440; nonstandard output selection and the added 6K/8K presets still require runtime validation.
+
+## Windowed capture follow-up and runtime validation
+
+- Correct Map's exclusive end to offset + (height-1)*pitch + width*sizeof(float). GetCopyableFootprints omits final-row padding: for 2508x704 the old range exceeded the allocation by 208 bytes and Map returned 0x80070057. Validate the range against the allocation.
+- Candidate order (changed 2026-12-15): the standard half-size texture first, then the actual full-size/padded texture (relative squared size error <0.005), then other candidates. Preserve actual dimensions for copy and projection. Candidate presets through 8K are selection aids, not claims of tested modes.
+- Why half-size first: measured with the depth coverage grid log (VerboseLogs=1). At 1920x1080 the half-size 960x540 texture held terrain depth in 100% of every screen block, while the full-size 1920x1080 one had about 74% overall and almost none in the top row (far ground), so far squares got no height. At a 2560x1421 output the exact-half 1280x710 texture was also 100%. Other depth-like textures of intermediate sizes (1440x800 to 1740x964, 47-63% coverage) fail the camera check. Why the game makes the full-size one incomplete is not known. Just after the Surface Map opens the half-size texture is still empty for about a second, so the full-size candidate is held back for up to 1.5 s while the half-size one is retried every 150 ms. The full-size and other candidates stay as a fallback because the 5120x1409 windowed run above had a half-size source that reconstructed extreme heights; that mode has not been re-tested.
+
+### Why there is no single depth buffer (investigated 2026-12-15)
+- There is no fixed "full-size" and "half-size" pair. The game keeps a pool of depth-like textures (about 40 on one Surface Map open, 1920x1080 down to 652x366). They are placed resources (CreatePlacedResource) in a heap the game shares between passes, and only one of them holds the live scene depth at a time. Several can have the same size: at 2560x1440 two 1280x720 textures sat in one heap (offsets 67174400 and 127205376); the newer was empty, the older was 100% complete.
+- Which size is complete depends on the output resolution (VerboseLogs coverage grid, share of pixels with terrain depth): 1920x1080 output: the 960x540 texture 100%, the 1920x1080 one 74% (top row about 0-18%, second row about 45%, so the far ground had no depth); 2560x1421 and 2560x1440: the exact-half texture 100%; 3440x1409 (window height 1409): the full-size 3440x1408 texture 100% and the half-size 1720x704 never filled. So neither "always half" nor "always full" works. Intermediate sizes (1440x800 to 1740x964) held 47-63% and fail the camera check.
+- Conclusion: keep content-based selection (validate each candidate against the camera projection and its depth coverage, retry empty ones, keep a working one until invalidated). Do not try to hard-code one buffer. Only reverse engineering the render graph (finding the depth by the role the terrain pass gives it, not by size) could replace this, and it was judged not worth it. Not known: why the game leaves part of the full-size texture empty at 1920x1080, and whether other passes alias and overwrite the depth memory (a log of every placed resource heap range would show it).
+- How to look again: VerboseLogs=1 logs a "depth coverage grid" (8 x 6 blocks, percent of valid pixels) and a "depth buffer origin" line (placed/committed, heap, offset, age) for every candidate tried. Textures restored after a hot reload are recorded as committed with heap 0 (artifact of DepthAdopt, not real).
+- Possible improvement not done: remember which source (half or full) worked at each output size and try it first, to skip the up-to-1.5 s wait at sizes where the half-size texture stays empty (3440x1409).
+
+### Surface Map far terrain (fixed 2026-12-15)
+- Symptom: resource squares missing at the top (north, far side) of the Surface Map until the map was closed and reopened. Cause, in this order: (1) the full-size depth texture was picked first although it lacks the far ground (see above); (2) DepthSurfaceZ needed both ends of its +/-400 m height bracket on screen, so far (top) and near (bottom) rows found no height: a point above the top edge now counts as above the ground and one below the bottom edge as under it; (3) squares with no height were skipped: with a depth capture present they are now placed on the target plane (cam.tz), and a height more than max(150 m, 0.25 x camera distance) from that plane is treated as unknown, since it drew squares edge-on as thin dark lines.
+- The requested square (half-width) is widened to the ground footprint of the screen corners and edge midpoints (Proj::OnPlane, capped at 6000 m) and the fine scan radius follows it. It was not the cause here (the screen reached 787 m, the old request was 1059 m) but is correct for steeper views.
+- Diagnostics (VerboseLogs=1): "surface footprint", "surface squares top/middle/bottom third" (on screen / without height / hidden).
+- Developer build only (HOT_RELOAD=ON): F10 shows an in-game window with the last 28 log lines (RS_DEV_BUILD, ring buffer in log.cpp). F9 loads the last save in the game, so it must not be used.
+- Resource serials define conservative retirement boundaries before ResizeBuffers and for new near-half creation batches (>250ms apart). Include siblings created during the prior 250ms so full-size textures created just before half-size siblings remain eligible. Exclude older batches before ranking. This is a retirement heuristic, not GPU-write verification: unrelated allocations may force reacquisition, and excluded reused textures do not become eligible automatically.
+- Invalidate old capture epochs, clear selection/depth state, and retain in-flight references until completion. Try all untried candidates before deferred retries; retry the oldest eligible deadline, preserving ranked order for ties.
+- Validate reconstructed heights across the capture before selecting or writing cells. Reject if >1% of decoded samples are non-finite or exceed target Z +/- max(1000m, 2*camera distance). This experimental heuristic is not a verified game terrain bound and may reject unusually tall/distant terrain. Individual outlier samples are excluded.
+- Write heights for new cells or changes >5cm. With an unchanged camera matrix and dimensions, retain the published view when no cells materially change. Streaming, scan revisions and camera movement can still rebuild stationary geometry.
+- Rings draw independently of temporary resource-scan invalidity. Hold cursor-ground coordinates during misses only while the camera/projection, output and map generation remain unchanged, without a rendering gap >=500ms. Rings and center marker continue to share one flat camera-target plane.
+- VerboseLogs=0 is the default, including absent/invalid settings. VerboseLogs=1 enables optional texture/preset, candidate, retirement, readback, visibility, redraw and height measurements after restart. The value is serialized when settings.ini is rewritten. Disabled mode skips optional probe-log loops, redraw accounting and verbose argument formatting/file writes. Startup/resize dimensions, accepted sources and failures remain logged.
+- Runtime evidence: 5120x1440 startup accepted 2560x720 depth; nonstandard 5120x1409 exercised 5016x1408 full-size and 2508x704 half-size sources. A half-size source passed the center check but reconstructed extreme heights; full-size preference and multi-point validation address that observed failure. User subsequently verified multiple opens/reopens with zoom/scroll working. No universal resolution/terrain claim; 6K/8K remain unverified. Loaded beacon values 150m and 250m were observed with matching ring colors.
+- Release builds passed; no automated tests added or run.
+## Native colors, biome membership and geographic estimates
+
+The implemented paths, verified record layouts, Address Library IDs, ownership rules and runtime evidence are consolidated in [BIOME_RESEARCH.md](BIOME_RESEARCH.md). Player coordinates and biome snapshots poll once per second. With coordinates enabled, changes to the selected point also queue an update on the next game tick. Successful biome membership is cached on the native 100m grid within the existing planet/worldcell coordinate generation; projection changes reuse it. Native colors default on. Biome tint, geographic display and VerboseLogs default off. XYZ remains visible with its map.
+
+Native resource colors use the verified 1.16.244 normalized floats at BGSResource+0xE0, not the older CommonLib +0xD8 layout. Biome tints use CNAM, black-to-BMC1 fallback and collision-to-BMC3 fallback, at approximately 25% opacity. Estimated lat/lon uses checked same-face POI controls and the native nonlinear projection, with cached spherical grid interpolation as fallback. Every native helper is version/RVA gated; no guessed offsets or hardcoded planetary radius are introduced.
+
+## Review hardening: depth lifetime, polling and bounded work
+
+- Worker scratch sums/counts are cleared on every normal exit after splatting, including epoch cancellation. A subsequent job also recovers scratch left by a guarded worker fault. The output-epoch checks remain in place.
+- Retain a stationary depth view only when camera, averaged heights and the complete depth pixel array are unchanged. Compare immutable pixels on the worker outside the view mutex; changed coverage updates visibility even when 8m averages match.
+- Back off failed capture object creation for one second; discard an unsuccessfully closed command list before retrying. Hot-reload handoff transfers only non-retired tracked textures and releases excluded references.
+- Failed settings saves retain dirty state but retry no more often than every five seconds. Shared virtual keys are consumed once per frame, then the same press count is offered to every bound action. Verbose scanner/menu observation runs before the hidden-view gate, under the existing exception protection.
+- Geographic fallback retains only the active player/selected stencils after each coordinate update (at most eight functional nodes, ten with verbose raw-point probes; at most twenty during replacement). Biome rendering probes only visible 100m grid keys, including partially visible boundary cells; it does not traverse the entire accumulated membership cache per frame.
+- RGBA8 UNORM outputs can reuse a fenced GPU buffer of terrain quads at Present. This path applies card and prompt exclusions before upload. The normal pre-UI route uses an unfiltered batch for matching single-sample RGBA8 targets independently of logging. A batch can only be recorded on its intended route. Present batching still needs in-game verification.
+- The Surface Map retains visible cells across depth-only reprojections. The verbose redraw summary counts cell refresh requests separately from geometry rebuild requests. The cursor ray cache also tracks depth publication. Flat rings reuse projected points while the camera, centre and radii stay fixed.
+
+The same depth corrections are prepared independently on local branch review-fixes-pr6, with plugin version 1.0.1 to satisfy the version workflow. This feature branch includes that history and targets version 1.2.0. PR6's current description already explicitly authorizes the loaded-radius outer sentinel and 250m yellow fallback. Neither review thread state nor remote branch heads are changed by the local preparation.
+
+## Rendering and report cache maintenance
+
+- The guarded native movie pass consumes previously published terrain. Four missed presentations trigger filtered Present fallback. Keep UI exclusions out of the common geometry builder. Verify the native pass on additional output sizes before claiming support.
+- Reuse cells across small camera moves with padded world bounds. Check level of detail, stride, generation, scan changes, clipping and palette. Heights belong to the retained cell list and terrain revision. Screen depth remains camera-specific.
+- The mini map caches cells separately from rotation. The player panel copies only new snapshots. Area summaries cache both sorted radii, center, generation, palette and scan revision. Keep the per-zone denominators separate.
+- Coordinate calibration is driven by display demand. Diagnostic probes must never supply additional production anchors. The existing map bar owns Cycle, Biomes and Lat/Lon. Only the palette hint belongs in the information panel.
+
+## PR #8 runtime observations
+
+- Starfield 1.16.244 at 5120x1440 SDR with VerboseLogs=0 recorded 24,404 terrain quads in one pre-UI draw. The coarse pass completed before the fine pass. The player report sampled 3,069 positions through 250 m and separated primary Lead from outer-only Alkanes with a live 150 m beacon radius.
+- The map manager registered 18 buttons. The previous 16-entry order guard skipped reordering. Registration checks and sorting now share a 32-entry bound with fixed-address references. Verify final Back placement and input in game. The run predates this order fix.
+- One 6.7 ms menu frame coincided with initial registration. The user reported responsive interaction. No sustained FPS benchmark was recorded.

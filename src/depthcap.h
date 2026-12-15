@@ -8,13 +8,17 @@ namespace rs
 {
 	// Tracks large depth+stencil D3D12 textures as the game creates them (needs MinHook initialised).
 	bool InstallDepthTracking();
+	// Retire pre-resize candidates without releasing any pending GPU-copy reference.
+	void DepthBeginResize();
+	// End a map session without losing validated same-world terrain.
+	void DepthClose();
 
 	// Call once per frame while the Surface Map overlay is drawn (render thread). Reads the scene depth buffer back asynchronously;
 	// a worker thread turns it into a terrain height grid that is kept while the game runs. W/H = output size in pixels.
 	void DepthTick(ID3D12Device* dev, ID3D12CommandQueue* q, const SMCamera& cam, float W, float H);
 
-	// Hot reload: DepthStop joins the worker, waits for the GPU and releases everything (the tracked depth textures go to `out`);
-	// DepthAdopt takes those textures over in the next copy.
+	// Join the worker. Pass null to retain all resources if OverlayStop could not
+	// confirm queue completion. Otherwise transfer tracked textures to the next core.
 	void DepthStop(HandOff* out);
 	void DepthAdopt(const HandOff* in);
 
@@ -25,11 +29,14 @@ namespace rs
 	bool TerrainHeightKnown(float x, float y, float* z);
 
 	// Same, with outlier heights replaced by the median of the neighbours (used to place map squares and the base circle).
-	bool TerrainHeightRobust(float x, float y, float* z);
+	bool TerrainHeightRobust(float x, float y, float* z, bool requireSupport = false);
+
+	// Even values identify completed terrain updates. Odd means the worker is writing.
+	unsigned TerrainRevision();
 
 	// The newest depth capture; DepthHidden tells whether a world point is behind the terrain in that capture (so it should not be drawn).
 	struct DepthView;
-	std::shared_ptr<const DepthView> DepthViewLatest();
+	std::shared_ptr<const DepthView> DepthViewLatest(const SMCamera& cam);
 	bool DepthHidden(const DepthView& v, float x, float y, float z);
 
 	// The terrain height at x,y as that depth capture sees it (bisection within +/- range of zGuess); false when it cannot tell.

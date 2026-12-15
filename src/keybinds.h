@@ -28,12 +28,20 @@ namespace rs
 		bool playStationNames = false; // pad_labels=playstation: L1 R1 L2 R2 in hints
 	};
 
+	// Every binding of PadKeys as a member pointer, so loops (the ini reader, the poll, the caps signature) do not list the fields by hand.
+	// The first five are the gameplay actions in the order of enum PadAction (gamepad.h); surface is last.
+	inline constexpr PadBind PadKeys::* kPadBinds[] = { &PadKeys::panel, &PadKeys::miniMap, &PadKeys::zoomIn, &PadKeys::zoomOut, &PadKeys::cycle, &PadKeys::surface };
+	inline constexpr int kPadBindCount = static_cast<int>(sizeof(kPadBinds) / sizeof(kPadBinds[0]));
+
 	// The keys that control the mod, as Windows virtual-key codes (0 = unbound). Read once at start-up from
 	// Documents\My Games\Starfield\SFSE\OutpostResourceMap\controls.ini (written with the defaults when it does not exist).
 	struct Keys
 	{
 		int panel = 0x70;      // F1: Outpost Resources panel; while the Surface Map is open: the Surface Map overlay
 		int miniMap = 0x71;    // F2: mini map
+		int biome = 0x72;       // F3: biome tint on both maps
+		int coordinates = 0x73; // F4: Surface Map latitude/longitude section (XYZ always shown)
+		int palette = 0x74;     // F5: game/plugin resource colors
 		int zoomIn = 0x6B;     // Num+: mini map zoom in
 		int zoomOut = 0x6D;    // Num-: mini map zoom out
 		int cycle = 0x6E;      // Num.: show one resource at a time (press again to cycle)
