@@ -10,14 +10,16 @@
 #include <cstdint>
 #include <cstring>
 #include <cmath>
-#include <mutex>
+#include <atomic>
 
 namespace rs
 {
     namespace
     {
-        std::mutex s_mutex;
-        BeaconRadius s_radius;
+        // the radius and its "live" flag as one atomic word (the float's bits, then the flag in bit 32): readers never block and never see half of an update
+        std::atomic<std::uint64_t> s_packed{ 0x437A0000ull };   // 250 m, not live
+        std::uint64_t Pack(const BeaconRadius& r) { std::uint32_t bits; std::memcpy(&bits, &r.metres, 4); return bits | (r.live ? 1ull << 32 : 0ull); }
+        BeaconRadius Unpack(std::uint64_t v) { BeaconRadius r; const std::uint32_t bits = static_cast<std::uint32_t>(v); std::memcpy(&r.metres, &bits, 4); r.live = (v >> 32 & 1) != 0; return r; }
         constexpr std::uint32_t kBeacon = 0x2C60E9, kRadiusAV = 0x63FC5;
         struct Property { std::uintptr_t av, curve; float value; std::uint32_t padding; };
         static_assert(sizeof(Property) == 24);
@@ -95,29 +97,29 @@ namespace rs
 
     BeaconRadius GetBeaconRadius()
     {
-        std::lock_guard lock(s_mutex);
-        return s_radius;
+        return Unpack(s_packed.load(std::memory_order_acquire));
     }
 
     void RefreshBeaconRadius()
     {
+        // Only the game thread calls this. A base record does not change while the game runs, so a good read is repeated rarely; a failed one (the form is not loaded yet) sooner.
         static DWORD last = 0;
         static bool logged = false;
         static char lastReason[96]{};
         const DWORD now = GetTickCount();
-        if (logged && now - last < 2000) return;
+        if (logged && now - last < (Unpack(s_packed.load(std::memory_order_relaxed)).live ? 30000u : 5000u)) return;
         last = now;
         BeaconRadius next;
         const char* reason = ReadRadius(&next.metres);
         next.live = reason == nullptr;
         if (!next.live) next.metres = 250.f;
-        std::lock_guard lock(s_mutex);
-        if (!logged || next.live != s_radius.live || next.metres != s_radius.metres || std::strcmp(lastReason, reason ? reason : "")) {
+        const BeaconRadius old = Unpack(s_packed.load(std::memory_order_relaxed));
+        if (!logged || next.live != old.live || next.metres != old.metres || std::strcmp(lastReason, reason ? reason : "")) {
             Log("beacon radius: ACTI %08X AVIF %08X source=%s radius=%gm reason=%s (loaded base record; no placed reference)",
                 kBeacon, kRadiusAV, next.live ? "live-property-sheet" : "fallback", next.metres, reason ? reason : "read succeeded");
             std::strncpy(lastReason, reason ? reason : "", sizeof(lastReason) - 1);
             logged = true;
         }
-        s_radius = next;
+        s_packed.store(Pack(next), std::memory_order_release);
     }
 }

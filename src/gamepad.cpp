@@ -71,6 +71,10 @@ namespace rs
 		if (!k.enabled) { g_surfPadDown.store(false); return; }
 		if (!g_loadTried) Load();
 		if (!g_getState) return;
+		if (!focused) {   // nothing fires without the focus: do not ask XInput at 250 Hz (the state is cleared once, a pad that was unplugged meanwhile is noticed on the next focused poll)
+			if (g_haveSnapshot || g_surfPadDown.load(std::memory_order_relaxed)) ResetState();
+			return;
+		}
 		const DWORD now = GetTickCount();
 		if (g_slot < 0) {
 			if (now - g_lastProbe < 1500) return;
@@ -81,7 +85,6 @@ namespace rs
 		}
 		XINPUT_STATE st{};
 		if (g_getState(g_slot, &st) != ERROR_SUCCESS) { Log("pad: controller %d disconnected", g_slot); g_slot = -1; ResetState(); return; }
-		if (!focused) { ResetState(); return; }
 
 		const WORD buttons = st.Gamepad.wButtons;
 		const BYTE lt = st.Gamepad.bLeftTrigger, rt = st.Gamepad.bRightTrigger;
@@ -92,9 +95,9 @@ namespace rs
 		const bool record = !g_haveSnapshot;
 		g_haveSnapshot = true;
 
-		const PadBind* const all[kPadActionCount] = { &k.panel, &k.miniMap, &k.zoomIn, &k.zoomOut, &k.cycle };
+		static_assert(kPadActionCount <= kPadBindCount, "one binding per action");
 		for (int i = 0; i < kPadActionCount; ++i) {
-			const bool d = BindDown(*all[i], buttons);
+			const bool d = BindDown(k.*kPadBinds[i], buttons);
 			if (d && !g_prev[i] && !record) g_count[i].fetch_add(1);
 			g_prev[i] = d;
 		}

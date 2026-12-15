@@ -15,11 +15,15 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
+#include <new>
 #include <deque>
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <tuple>
+#include <condition_variable>
 #include <unordered_map>
 #include <vector>
 
@@ -74,9 +78,7 @@ namespace rs
 		double CandidateScore(const DInfo& info, const ResolutionPreset& preset, float W, float H)
 		{
 			const auto error = [&](double width, double height) {
-				const double dx = (static_cast<double>(info.w) - width) / width;
-				const double dy = (static_cast<double>(info.h) - height) / height;
-				return dx * dx + dy * dy;
+				return RelErr2(static_cast<double>(info.w), static_cast<double>(info.h), width, height);
 			};
 			const double full = error(W, H);
 			if (full < 0.005) return -1; // observed full-size/padded source first; still requires validation
@@ -119,51 +121,67 @@ namespace rs
 			if (!out || !d || !DepthLike(d)) return;   // the common case (almost every texture) returns right here
 			auto* r = static_cast<ID3D12Resource*>(out);
 			LogResolutionProbe(d->Width, d->Height);
-			std::lock_guard g(g_mu);
-			const UINT64 serial = ++g_resourceSerial;
-			const double W = g_actualW.load(), H = g_actualH.load();
-			const double dx = W > 0 ? (d->Width - W * 0.5) / (W * 0.5) : 100;
-			const double dy = H > 0 ? (d->Height - H * 0.5) / (H * 0.5) : 100;
-			if (dx * dx + dy * dy < 0.005) {
-				const DWORD now = GetTickCount();
-				// Conservative replacement cohort: never fall back to pre-cohort textures.
-				// Creation is not proof of current writes; prefer no capture over retired data.
-				if (!g_lastNearCreation || now - g_lastNearCreation > 250) {
-					UINT64 batchStart = serial;
-					for (const auto& entry : g_info) if (now - entry.second.created <= 250) batchStart = std::min(batchStart, entry.second.serial);
-					g_minResourceSerial = std::max(g_minResourceSerial, batchStart); // retain full-size siblings created just before half-size siblings
-					{ std::lock_guard publish(g_publishMu); ++g_outputEpoch; }
-					RS_VERBOSE_LOG("depth retirement: new near-half creation cohort starts at serial=%llu actual=%llux%u; older textures excluded", static_cast<unsigned long long>(serial), static_cast<unsigned long long>(d->Width), d->Height);
+			// Evicted textures are released and the cohort is logged after g_mu is dropped: neither may run under the lock.
+			ID3D12Resource* dead[kMaxHeld + 40]; int nDead = 0;
+			bool newCohort = false; UINT64 cohortSerial = 0;
+			{
+				std::lock_guard g(g_mu);
+				const UINT64 serial = ++g_resourceSerial;
+				const double W = g_actualW.load(), H = g_actualH.load();
+				const double err = W > 0 && H > 0 ? RelErr2(static_cast<double>(d->Width), static_cast<double>(d->Height), W * 0.5, H * 0.5) : 200.0;
+				if (err < 0.005) {
+					const DWORD now = GetTickCount();
+					// Conservative replacement cohort: never fall back to pre-cohort textures.
+					// Creation is not proof of current writes; prefer no capture over retired data.
+					if (!g_lastNearCreation || now - g_lastNearCreation > 250) {
+						UINT64 batchStart = serial;
+						for (const auto& entry : g_info) if (now - entry.second.created <= 250) batchStart = std::min(batchStart, entry.second.serial);
+						g_minResourceSerial = std::max(g_minResourceSerial, batchStart); // retain full-size siblings created just before half-size siblings
+						{ std::lock_guard publish(g_publishMu); ++g_outputEpoch; }
+						newCohort = true; cohortSerial = serial;
+					}
+					g_lastNearCreation = now;
 				}
-				g_lastNearCreation = now;
+				g_info[r] = { d->Width, d->Height, d->Format, serial, GetTickCount() };
+				r->AddRef();
+				g_held.push_back(r);
+				// keep at most kMaxHeld textures and kMaxHeldBytes of video memory alive: our references stop the game from freeing them
+				UINT64 total = 0;
+				for (auto* x : g_held) { const DInfo& n = g_info[x]; total += n.w * n.h * 8; }   // depth + stencil: 8 bytes per pixel
+				while ((g_held.size() > kMaxHeld || (total > kMaxHeldBytes && g_held.size() > 2)) && nDead < static_cast<int>(sizeof(dead) / sizeof(dead[0]))) {
+					auto* old = g_held.front(); g_held.pop_front();
+					const DInfo& n = g_info[old]; total -= n.w * n.h * 8;
+					g_info.erase(old); dead[nDead++] = old;
+				}
 			}
-			g_info[r] = { d->Width, d->Height, d->Format, serial, GetTickCount() };
-			r->AddRef();
-			g_held.push_back(r);
-			// keep at most kMaxHeld textures and kMaxHeldBytes of video memory alive: our references stop the game from freeing them
-			UINT64 total = 0;
-			for (auto* x : g_held) { const DInfo& n = g_info[x]; total += n.w * n.h * 8; }   // depth + stencil: 8 bytes per pixel
-			while (g_held.size() > kMaxHeld || (total > kMaxHeldBytes && g_held.size() > 2)) {
-				auto* old = g_held.front(); g_held.pop_front();
-				const DInfo& n = g_info[old]; total -= n.w * n.h * 8;
-				g_info.erase(old); old->Release();
-			}
+			for (int i = 0; i < nDead; ++i) dead[i]->Release();
+			if (newCohort) RS_VERBOSE_LOG("depth retirement: new near-half creation cohort starts at serial=%llu actual=%llux%u; older textures excluded", static_cast<unsigned long long>(cohortSerial), static_cast<unsigned long long>(d->Width), d->Height);
 		}
 
-		HRESULT STDMETHODCALLTYPE hkCCR(ID3D12Device* d, const D3D12_HEAP_PROPERTIES* hp, D3D12_HEAP_FLAGS f, const D3D12_RESOURCE_DESC* desc, D3D12_RESOURCE_STATES s, const D3D12_CLEAR_VALUE* cv, REFIID riid, void** pp)
-		{ InFlight inflight; HRESULT hr = oCCR(d, hp, f, desc, s, cv, riid, pp); if (!g_stopping && SUCCEEDED(hr) && pp && riid == __uuidof(ID3D12Resource)) Record(*pp, desc); return hr; }
-		HRESULT STDMETHODCALLTYPE hkCPR(ID3D12Device* d, ID3D12Heap* h, UINT64 o, const D3D12_RESOURCE_DESC* desc, D3D12_RESOURCE_STATES s, const D3D12_CLEAR_VALUE* cv, REFIID riid, void** pp)
-		{ InFlight inflight; HRESULT hr = oCPR(d, h, o, desc, s, cv, riid, pp); if (!g_stopping && SUCCEEDED(hr) && pp && riid == __uuidof(ID3D12Resource)) Record(*pp, desc); return hr; }
-		HRESULT STDMETHODCALLTYPE hkCCR1(ID3D12Device* d, const D3D12_HEAP_PROPERTIES* hp, D3D12_HEAP_FLAGS f, const D3D12_RESOURCE_DESC* desc, D3D12_RESOURCE_STATES s, const D3D12_CLEAR_VALUE* cv, void* ses, REFIID riid, void** pp)
-		{ InFlight inflight; HRESULT hr = oCCR1(d, hp, f, desc, s, cv, ses, riid, pp); if (!g_stopping && SUCCEEDED(hr) && pp && riid == __uuidof(ID3D12Resource)) Record(*pp, desc); return hr; }
-		HRESULT STDMETHODCALLTYPE hkCCR2(ID3D12Device* d, const D3D12_HEAP_PROPERTIES* hp, D3D12_HEAP_FLAGS f, const void* desc1, D3D12_RESOURCE_STATES s, const D3D12_CLEAR_VALUE* cv, void* ses, REFIID riid, void** pp)
-		{ InFlight inflight; HRESULT hr = oCCR2(d, hp, f, desc1, s, cv, ses, riid, pp); if (!g_stopping && SUCCEEDED(hr) && pp && riid == __uuidof(ID3D12Resource)) Record(*pp, static_cast<const D3D12_RESOURCE_DESC*>(desc1)); return hr; }
-		HRESULT STDMETHODCALLTYPE hkCPR1(ID3D12Device* d, ID3D12Heap* h, UINT64 o, const void* desc1, D3D12_RESOURCE_STATES s, const D3D12_CLEAR_VALUE* cv, REFIID riid, void** pp)
-		{ InFlight inflight; HRESULT hr = oCPR1(d, h, o, desc1, s, cv, riid, pp); if (!g_stopping && SUCCEEDED(hr) && pp && riid == __uuidof(ID3D12Resource)) Record(*pp, static_cast<const D3D12_RESOURCE_DESC*>(desc1)); return hr; }
+		// One detour body for all five CreateXxxResource hooks. The resource description is the third argument after the device in every one of
+		// them; riid and the output pointer are always the last two.
+		template <auto& Orig, class Fn> struct CreateHook;
+		template <auto& Orig, class... A>
+		struct CreateHook<Orig, HRESULT(STDMETHODCALLTYPE*)(ID3D12Device*, A...)>
+		{
+			static HRESULT STDMETHODCALLTYPE Detour(ID3D12Device* dev, A... a)
+			{
+				InFlight inflight;
+				HRESULT hr = Orig(dev, a...);
+				const auto args = std::forward_as_tuple(a...);
+				constexpr size_t n = sizeof...(A);
+				void** pp = std::get<n - 1>(args);
+				if (!g_stopping && SUCCEEDED(hr) && pp && std::get<n - 2>(args) == __uuidof(ID3D12Resource))
+					Record(*pp, static_cast<const D3D12_RESOURCE_DESC*>(std::get<2>(args)));
+				return hr;
+			}
+		};
 
 		// ======================= terrain height grid (lock-free table of 64x64-cell chunks) =======================
 		constexpr float kHCell = 8.f;
 		constexpr int   kTab = 256;                    // chunks per axis; a chunk is 512 m, so the table spans +/-65 km
+		constexpr int   kMaxChunks = 2048;             // 32 MB ceiling for all height chunks (live + recycled)
+		constexpr int   kChunkHeadroom = 300;          // one splat window touches at most 17 x 17 chunks
 		std::atomic<unsigned> g_terrainRevision{ 0 };
 		std::atomic<int> g_gridGeneration{ -1 };
 		struct HChunk {
@@ -172,6 +190,11 @@ namespace rs
 			HChunk() { Clear(); }
 		};
 		std::atomic<HChunk*> g_htab[kTab * kTab];      // zero-initialised (static storage)
+		// Chunk ownership. Only the worker thread (the single writer) links, unlinks and recycles chunks; DepthStop touches them after the worker is
+		// joined. A chunk that leaves the table goes to the free list and is reused, never deleted before DepthStop, so a render-thread reader that
+		// already loaded the pointer reads stale or NaN-cleared heights at worst, never freed memory.
+		std::vector<HChunk*> g_freeChunks;
+		int g_chunkTotal = 0;                          // chunks allocated (linked + free)
 
 		inline HChunk* HChunkAt(int ix, int iy, bool create)
 		{
@@ -179,10 +202,13 @@ namespace rs
 			if (static_cast<unsigned>(cx) >= static_cast<unsigned>(kTab) || static_cast<unsigned>(cy) >= static_cast<unsigned>(kTab)) return nullptr;
 			auto& slot = g_htab[cy * kTab + cx];
 			HChunk* p = slot.load(std::memory_order_acquire);
-			if (!p && create) {
-				auto* n = new HChunk;
-				HChunk* expect = nullptr;
-				if (slot.compare_exchange_strong(expect, n, std::memory_order_acq_rel)) p = n; else { delete n; p = expect; }
+			if (!p && create) {   // worker thread only
+				HChunk* n = nullptr;
+				if (!g_freeChunks.empty()) { n = g_freeChunks.back(); g_freeChunks.pop_back(); n->Clear(); }
+				else if (g_chunkTotal < kMaxChunks) { n = new (std::nothrow) HChunk; if (n) ++g_chunkTotal; }
+				if (!n) return nullptr;   // at the ceiling: the cell is skipped
+				slot.store(n, std::memory_order_release);
+				p = n;
 			}
 			return p;
 		}
@@ -190,6 +216,21 @@ namespace rs
 		{
 			const HChunk* p = HChunkAt(ix, iy, false);
 			return p ? p->h[(ix & 63) + ((iy & 63) << 6)].load(std::memory_order_relaxed) : NAN;
+		}
+
+		// Make room for the next splat window: when few chunks are free, unlink those farthest from the target (never inside the window) and recycle them.
+		void EvictFarChunks(int tcx, int tcy)
+		{
+			const auto available = [] { return static_cast<int>(g_freeChunks.size()) + (kMaxChunks - g_chunkTotal); };
+			if (available() >= kChunkHeadroom) return;
+			for (int keep : { 96, 64, 48, 32, 24, 16, 12 }) {
+				for (int i = 0; i < kTab * kTab && available() < kChunkHeadroom * 2; ++i) {
+					const int cx = i % kTab, cy = i / kTab;
+					if (std::max(std::abs(cx - tcx), std::abs(cy - tcy)) <= keep) continue;
+					if (HChunk* p = g_htab[i].exchange(nullptr, std::memory_order_acq_rel)) g_freeChunks.push_back(p);
+				}
+				if (available() >= kChunkHeadroom * 2) break;
+			}
 		}
 
 		// ======================= async readback (render thread) =======================
@@ -225,6 +266,8 @@ namespace rs
 		std::unordered_map<ID3D12Resource*, DWORD> g_retryAt;      // transiently empty buffers are retried after a short cooldown
 		ID3D12Resource*                      g_newestSeen = nullptr;
 		std::mutex                           g_selMu;
+		std::atomic<bool>                    g_haveSel{ false };   // mirrors g_sel != nullptr for the render thread's lock-free check
+		inline void SetSel(ID3D12Resource* r) { g_sel = r; g_haveSel.store(r != nullptr, std::memory_order_relaxed); }   // g_selMu held
 
 		struct Job { std::vector<float> d; int w{}, h{}; SMCamera cam; float W{}, H{}, player[3]{}; ID3D12Resource* cand{}; unsigned outputEpoch{}, session{}; int generation{}; DWORD submitted{}; bool playerValid{}; };
 		bool Current(const Job& j)
@@ -233,6 +276,8 @@ namespace rs
 		}
 		std::mutex           g_jmu;
 		Job                  g_job;
+		std::condition_variable g_jcv;                 // wakes the worker (waits on g_jmu): a job arrived or the worker must stop
+		std::vector<std::vector<float>> g_pool;        // recycled depth pixel buffers (guarded by g_jmu): the render thread reuses them instead of allocating 8 MB per capture
 		std::atomic<bool>    g_hasJob{ false };
 		std::atomic<bool>    g_workerStarted{ false };
 		std::atomic<bool>    g_workerStop{ false };
@@ -242,11 +287,35 @@ namespace rs
 		std::mutex                         g_viewMu;
 		std::shared_ptr<const DepthView>  g_view;   // newest validated capture; replaced whole, never edited
 
-		void ClearHeights()   // worker thread only (the single writer): chunks stay allocated, their heights become unknown
+		void RecycleBuffer(std::vector<float>&& v)
+		{
+			if (v.capacity() == 0) return;
+			std::lock_guard g(g_jmu);
+			if (g_pool.size() < 2) g_pool.push_back(std::move(v));
+		}
+		// A retired view is destroyed by the caller outside g_viewMu; when nothing else holds it, its pixel buffer goes back to the pool.
+		void RecycleView(std::shared_ptr<const DepthView>&& v)
+		{
+			if (v && v.use_count() == 1) RecycleBuffer(std::move(const_cast<DepthView&>(*v).d));   // the view was created non-const (make_shared<DepthView>)
+			v.reset();
+		}
+
+		// Worker-owned scratch for one splat window; lives only as long as the worker thread.
+		struct Scratch
+		{
+			static constexpr int N = 1024;
+			struct Update { std::atomic<float>* cell; float z; };
+			std::vector<float> sum;
+			std::vector<unsigned> cnt;
+			std::vector<int> touched;
+			std::vector<Update> updates;   // bounded by the scratch window
+			Scratch() : sum(static_cast<size_t>(N) * N, 0.f), cnt(static_cast<size_t>(N) * N, 0) {}
+		};
+
+		void ClearHeights()   // worker thread only (the single writer): chunks leave the table (heights unknown) and are kept for reuse
 		{
 			for (auto& slot : g_htab) {
-				HChunk* p = slot.load(std::memory_order_acquire);
-				if (p) p->Clear();
+				if (HChunk* p = slot.exchange(nullptr, std::memory_order_acq_rel)) g_freeChunks.push_back(p);
 			}
 		}
 
@@ -280,7 +349,7 @@ namespace rs
 				j.generation, j.session, j.outputEpoch, GetTickCount()-j.submitted, j.cam.px, j.cam.py, j.cam.pz, j.player[0], j.player[1], j.player[2], x, y, raw, xyz[0], xyz[1], xyz[2], cell, interp, robust, count, count ? hi-lo : NAN);
 		}
 
-		void ProcessJob(Job& j)
+		void ProcessJob(Job& j, Scratch& scratch)
 		{
 			if (!Current(j)) return;
 			if (g_gridGeneration.load() != j.generation) {
@@ -310,7 +379,7 @@ namespace rs
 					// Give a previously working texture one early retry, then let alternatives compete.
 					const bool firstMiss = j.cand == g_preferred && !g_retryAt.count(j.cand);
 					g_retryAt[j.cand] = GetTickCount() + (firstMiss ? 200 : 1000);
-					if (g_sel == j.cand) g_sel = nullptr;
+					if (g_sel == j.cand) SetSel(nullptr);
 				}
 				RS_VERBOSE_LOG("depth height: candidate %dx%d deferred: %s ground=%.2f%% ratio=%.6g selected=%d", w, h, why, nzfrac * 100., matchRatio, already);
 			};
@@ -359,11 +428,9 @@ namespace rs
 			if (samples < 6 || consistent * 4 < samples * 3) { defer("inconsistent central heights"); return; }
 
 			// splat the visible terrain into a temporary window of 8 m cells around the target (every 2nd pixel: pixels are smaller than cells)
-			constexpr int N = 1024;
+			constexpr int N = Scratch::N;
 			const int ox = static_cast<int>(std::floor(j.cam.tx / kHCell)) - N / 2, oy = static_cast<int>(std::floor(j.cam.ty / kHCell)) - N / 2;
-			static std::vector<float> sum; static std::vector<unsigned> cnt;
-			if (sum.empty()) { sum.assign(static_cast<size_t>(N) * N, 0.f); cnt.assign(static_cast<size_t>(N) * N, 0); }
-			static std::vector<int> touched;
+			auto& sum = scratch.sum; auto& cnt = scratch.cnt; auto& touched = scratch.touched;
 			// Also recover scratch entries left by a worker SEH fault on the preceding job.
 			for (int idx : touched) { sum[idx] = 0; cnt[idx] = 0; }
 			touched.clear();
@@ -402,9 +469,9 @@ namespace rs
 				return;
 			}
 			if (!Current(j)) return;
-			struct Update { std::atomic<float>* cell; float z; };
-			static std::vector<Update> updates; // bounded by the scratch window
+			auto& updates = scratch.updates;
 			updates.clear();
+			EvictFarChunks((static_cast<int>(std::floor(j.cam.tx / kHCell)) >> 6) + kTab / 2, (static_cast<int>(std::floor(j.cam.ty / kHCell)) >> 6) + kTab / 2);
 			unsigned jumps = 0;
 			const bool verbose = VerboseLogsEnabled();
 			float minZ = INFINITY, maxZ = -INFINITY, maxHeightChange = 0;
@@ -444,7 +511,7 @@ namespace rs
 				std::lock_guard g(g_selMu);
 				if (!Current(j)) return;
 				g_retryAt.erase(j.cand);
-				g_sel = g_preferred = j.cand;
+				SetSel(j.cand); g_preferred = j.cand;
 			}
 			if (!already) Log("depth height: using the %dx%d depth buffer (ground %.0f%% of it)", w, h, nzfrac * 100.0);
 
@@ -473,9 +540,12 @@ namespace rs
 				auto v = std::make_shared<DepthView>();
 				v->generation = j.generation; v->epoch = j.outputEpoch;
 				v->d = std::move(j.d); v->w = w; v->h = h; std::memcpy(v->M, M, sizeof(v->M)); v->lam = lam; v->mu = mu;
-				std::lock_guard g(g_viewMu);
-				if (!Current(j)) return;
-				g_view = std::move(v);
+				{
+					std::lock_guard g(g_viewMu);
+					if (!Current(j)) return;
+					g_view = std::move(v);
+				}
+				RecycleView(std::move(previousView));   // the old capture is released here, outside g_viewMu
 			}
 
 			const int n = ++g_jobsDone;
@@ -485,18 +555,24 @@ namespace rs
 			}
 		}
 
-		void SafeProcess(Job* j)
+		void SafeProcess(Job* j, Scratch* s)
 		{
-			__try { ProcessJob(*j); } __except (EXCEPTION_EXECUTE_HANDLER) { Log("depth height: worker fault"); }
+			__try { ProcessJob(*j, *s); } __except (EXCEPTION_EXECUTE_HANDLER) { Log("depth height: worker fault"); }
 		}
 
 		void WorkerMain()
 		{
-			while (!g_workerStop.load()) {
-				if (!g_hasJob.load()) { Sleep(4); continue; }
+			Scratch scratch;   // about 8 MB, released when the worker exits
+			for (;;) {
 				Job job;
-				{ std::lock_guard g(g_jmu); job = std::move(g_job); g_hasJob = false; }
-				SafeProcess(&job);
+				{
+					std::unique_lock lk(g_jmu);
+					g_jcv.wait(lk, [] { return g_hasJob.load() || g_workerStop.load(); });
+					if (g_workerStop.load()) break;
+					job = std::move(g_job); g_hasJob = false;
+				}
+				SafeProcess(&job, &scratch);
+				RecycleBuffer(std::move(job.d));   // empty when the view took the pixels
 			}
 		}
 
@@ -651,20 +727,27 @@ namespace rs
 	{
 		if (!dev || !q || !cam.hasProj || !std::isfinite(W) || !std::isfinite(H) || W <= 0 || H <= 0) return;
 		static float outputW = 0, outputH = 0;
-		const auto& preset = NearestResolution(W, H);
+		static const ResolutionPreset* presetPtr = &kResolutionPresets[0];
 		if (W != outputW || H != outputH) {
+			presetPtr = &NearestResolution(W, H);   // only when the size changed
+			const ResolutionPreset& preset = *presetPtr;
 			std::lock_guard g(g_selMu);
 			{ std::lock_guard publish(g_publishMu); ++g_outputEpoch; }
-			g_sel = g_preferred = nullptr; g_retryAt.clear();
+			SetSel(nullptr); g_preferred = nullptr; g_retryAt.clear();
 			outputW = W; outputH = H;
 			g_actualW = W; g_actualH = H;
 			RS_VERBOSE_LOG("depth preference: actual output %.0fx%.0f; actual half %.1fx%.1f -> nearest core %s %ux%u, preferred depth %ux%u; actual dimensions retained for capture/projection", W, H, W * 0.5f, H * 0.5f, preset.name, preset.width, preset.height, preset.width / 2, preset.height / 2);
 		}
+		const ResolutionPreset& preset = *presetPtr;
 		static unsigned seenEpoch = ~0u;
 		const unsigned epoch = g_outputEpoch.load();
 		if (epoch != seenEpoch) {
-			{ std::lock_guard g(g_selMu); g_sel = g_preferred = nullptr; g_retryAt.clear(); g_newestSeen = nullptr; }
-			{ std::lock_guard g(g_viewMu); g_view.reset(); }
+			{ std::lock_guard g(g_selMu); SetSel(nullptr); g_preferred = nullptr; g_retryAt.clear(); g_newestSeen = nullptr; }
+			{
+				std::shared_ptr<const DepthView> retired;
+				{ std::lock_guard g(g_viewMu); retired = std::move(g_view); g_view.reset(); }
+				RecycleView(std::move(retired));   // freed outside g_viewMu
+			}
 			g_haveLastCam = false;
 			seenEpoch = epoch;
 			g_setupFailed = false; // A new output generation may make allocation possible again.
@@ -682,7 +765,7 @@ namespace rs
 			g_haveLastCam = false;
 			lastGeneration = generation;
 			std::lock_guard g(g_selMu);
-			g_sel = nullptr;
+			SetSel(nullptr);
 			g_retryAt.clear();
 		}
 		lastCall = t;
@@ -723,6 +806,7 @@ namespace rs
 				&& g_pendingSession == session && g_pendingGeneration == generation) {
 				Job j;
 				j.w = static_cast<int>(g_pw); j.h = static_cast<int>(g_ph);
+				{ std::lock_guard g(g_jmu); if (!g_pool.empty()) { j.d = std::move(g_pool.back()); g_pool.pop_back(); } }   // reuse a pixel buffer: no 8 MB allocation and zero-fill
 				j.d.resize(static_cast<size_t>(j.w) * j.h);
 				const auto* base = static_cast<const char*>(mapped) + g_pfp.Offset;
 				for (int y = 0; y < j.h; ++y) std::memcpy(&j.d[static_cast<size_t>(y) * j.w], base + static_cast<size_t>(y) * g_pfp.Footprint.RowPitch, static_cast<size_t>(j.w) * 4);
@@ -733,6 +817,7 @@ namespace rs
 				j.cam = g_pcam; j.W = g_pW; j.H = g_pH; j.cand = g_pcand;
 				for (int i = 0; i < 3; ++i) j.player[i] = g_pplayer[i];
 				{ std::lock_guard g(g_jmu); g_job = std::move(j); g_hasJob = true; }
+				g_jcv.notify_one();
 				if (g_traceCapture) RS_VERBOSE_LOG("depth capture: readback handed to worker %llux%u", static_cast<unsigned long long>(g_pw), g_ph);
 			} else if (mapped) { D3D12_RANGE none{ 0, 0 }; g_rb->Unmap(0, &none); }
 			if (g_pendingRes) { g_pendingRes->Release(); g_pendingRes = nullptr; }   // the copy has finished: give the texture back
@@ -744,8 +829,7 @@ namespace rs
 		const bool moved = !g_haveLastCam || std::fabs(cam.tx - g_lastCam.tx) > 0.05f || std::fabs(cam.ty - g_lastCam.ty) > 0.05f || std::fabs(cam.dist - g_lastCam.dist) > 0.05f
 			|| std::fabs(cam.px - g_lastCam.px) > 0.05f || std::fabs(cam.py - g_lastCam.py) > 0.05f || std::fabs(cam.pz - g_lastCam.pz) > 0.05f;
 		// until a depth buffer has been accepted, keep trying candidates quickly: nothing can be drawn before the first heights exist
-		bool haveSel;
-		{ std::lock_guard g(g_selMu); haveSel = g_sel != nullptr; }
+		const bool haveSel = g_haveSel.load(std::memory_order_relaxed);
 		const DWORD idleGap = !haveSel ? 100u : (g_sinceOpen < 15000 ? 400u : 3000u);   // every 400 ms for the first 15 s after opening the map, then every 3 s
 		if (!((moved && now - g_lastSubmit >= 66) || now - g_lastSubmit >= idleGap)) return;
 		if (VerboseLogsEnabled()) {
@@ -756,45 +840,57 @@ namespace rs
 			}
 		}
 
-		std::vector<std::pair<ID3D12Resource*, DInfo>> cands;
+		// Fast path: while the selected texture is still tracked and eligible there is nothing to rank. Otherwise rank into a fixed array
+		// (at most kMaxHeld + adopted textures are tracked; stable insertion sort keeps newest-first order for equal scores).
+		struct Cand { ID3D12Resource* r; DInfo info; double score; };
+		constexpr int kMaxCands = 40;
+		Cand cands[kMaxCands]; int nCands = 0;
+		ID3D12Resource* cur; { std::lock_guard g(g_selMu); cur = g_sel; }
+		bool curValid = false;
+		ID3D12Resource* newest = nullptr;
 		{
 			std::lock_guard g(g_mu);
+			if (cur) { auto f = g_info.find(cur); curValid = f != g_info.end() && f->second.serial >= g_minResourceSerial; }
 			for (auto it = g_held.rbegin(); it != g_held.rend(); ++it) {
 				auto f = g_info.find(*it);
-				if (f != g_info.end() && f->second.serial >= g_minResourceSerial) cands.push_back({ *it, f->second });
+				if (f == g_info.end() || f->second.serial < g_minResourceSerial) continue;
+				if (!newest) { newest = *it; if (curValid) break; }
+				if (!curValid && nCands < kMaxCands) cands[nCands++] = { *it, f->second, 0.0 };
 			}
 		}
-		if (cands.empty()) {
+		if (!newest) {
 			static DWORD lastEmptyLog = 0;
 			if (now - lastEmptyLog >= 5000) { lastEmptyLog = now; Log("depth capture: no eligible tracked textures for actual output %.0fx%.0f", W, H); }
 			return;
 		}
-		const auto newest = cands.front().first;
-		std::stable_sort(cands.begin(), cands.end(), [&](const auto& a, const auto& b) {
-			return CandidateScore(a.second, preset, W, H) < CandidateScore(b.second, preset, W, H);
-		});
+		for (int i = 0; i < nCands; ++i) cands[i].score = CandidateScore(cands[i].info, preset, W, H);
+		for (int i = 1; i < nCands; ++i) {
+			const Cand c = cands[i]; int k = i - 1;
+			while (k >= 0 && c.score < cands[k].score) { cands[k + 1] = cands[k]; --k; }
+			cands[k + 1] = c;
+		}
 		ID3D12Resource* pick = nullptr;
 		{
 			std::lock_guard g(g_selMu);
 			if (newest != g_newestSeen) { g_newestSeen = newest; g_retryAt.clear(); }   // a new texture appeared: re-evaluate
-			if (g_sel) for (auto& c : cands) if (c.first == g_sel) pick = c.first;
+			if (curValid && g_sel == cur) pick = cur;
 			if (!pick && g_preferred && !g_retryAt.count(g_preferred)) {
-				for (const auto& c : cands) if (c.first == g_preferred) pick = c.first;
+				for (int i = 0; i < nCands; ++i) if (cands[i].r == g_preferred) pick = cands[i].r;
 			}
 			if (!pick) {
 				// Finish the untried pool before revisiting deferred candidates. Otherwise a
 				// short cooldown at low frame rates can starve the bottom of the ranking.
-				for (const auto& c : cands) {
-					if (!g_retryAt.count(c.first)) { pick = c.first; break; }
+				for (int i = 0; i < nCands; ++i) {
+					if (!g_retryAt.count(cands[i].r)) { pick = cands[i].r; break; }
 				}
 				if (!pick) {
 					LONG oldestAge = -1;
-					for (const auto& c : cands) {
-						const auto retry = g_retryAt.find(c.first);
+					for (int i = 0; i < nCands; ++i) {
+						const auto retry = g_retryAt.find(cands[i].r);
 						if (retry == g_retryAt.end()) continue;
 						const LONG age = static_cast<LONG>(now - retry->second);
 						// Strict comparison preserves preset/newest ordering for equal deadlines.
-						if (age >= 0 && age > oldestAge) { oldestAge = age; pick = c.first; }
+						if (age >= 0 && age > oldestAge) { oldestAge = age; pick = cands[i].r; }
 					}
 				}
 			}
@@ -803,11 +899,11 @@ namespace rs
 		static ID3D12Resource* lastPick = nullptr;
 		static unsigned lastPickEpoch = 0;
 		if (VerboseLogsEnabled() && (pick != lastPick || lastPickEpoch != g_outputEpoch.load())) {
-			for (const auto& candidate : cands) if (candidate.first == pick) {
-				RS_VERBOSE_LOG("depth attempt: actual texture %llux%u format=%u; preferred standard half=%ux%u; path=%s", static_cast<unsigned long long>(candidate.second.w), candidate.second.h, static_cast<unsigned>(candidate.second.fmt), preset.width / 2, preset.height / 2,
-					candidate.second.w == preset.width / 2 && candidate.second.h == preset.height / 2 ? "standard-half" : "fallback-probe");
-				break;
-			}
+			DInfo di{}; bool found = false;
+			{ std::lock_guard g(g_mu); const auto it = g_info.find(pick); if (it != g_info.end()) { di = it->second; found = true; } }
+			if (found)
+				RS_VERBOSE_LOG("depth attempt: actual texture %llux%u format=%u; preferred standard half=%ux%u; path=%s", static_cast<unsigned long long>(di.w), di.h, static_cast<unsigned>(di.fmt), preset.width / 2, preset.height / 2,
+					di.w == preset.width / 2 && di.h == preset.height / 2 ? "standard-half" : "fallback-probe");
 			lastPick = pick; lastPickEpoch = g_outputEpoch.load();
 		}
 		{   // take our own reference while the texture is still tracked, so the game thread cannot free it under us
@@ -849,8 +945,12 @@ namespace rs
 
 	void DepthStop(HandOff* out)
 	{
-		g_workerStop = true;
+		// Order contract: the caller must have quiesced the render thread (no DepthTick, no TerrainHeight*/DepthViewLatest in flight) before this
+		// frees the height chunks below; OverlayStop drains the queue and removes its hooks first. The worker is joined before anything is freed.
+		{ std::lock_guard g(g_jmu); g_workerStop = true; }
+		g_jcv.notify_all();
 		if (g_worker) { if (g_worker->joinable()) g_worker->join(); delete g_worker; g_worker = nullptr; }
+		g_workerStarted = false; g_workerStop = false;   // a later DepthTick (after a failed stop) starts a fresh worker
 		if (!out) return; // queue drain failed, leave all GPU references in the resident module
 		g_pending = false;
 		if (g_pendingRes) { g_pendingRes->Release(); g_pendingRes = nullptr; }
@@ -871,7 +971,13 @@ namespace rs
 			g_info.clear();
 		}
 		for (auto& slot : g_htab) delete slot.exchange(nullptr);   // the worker is joined: nothing else touches the height grid
-		{ std::lock_guard g(g_viewMu); g_view.reset(); }
+		for (HChunk* p : g_freeChunks) delete p;
+		g_freeChunks.clear(); g_freeChunks.shrink_to_fit(); g_chunkTotal = 0;
+		{ std::lock_guard g(g_jmu); g_job = Job{}; g_hasJob = false; g_pool.clear(); g_pool.shrink_to_fit(); }
+		{
+			std::shared_ptr<const DepthView> retired;
+			{ std::lock_guard g(g_viewMu); retired = std::move(g_view); g_view.reset(); }
+		}
 	}
 
 	void DepthAdopt(const HandOff* in)
@@ -901,11 +1007,11 @@ namespace rs
 			const MH_STATUS s = MH_CreateHook(vt[slot], det, orig);
 			if (s == MH_OK) MH_EnableHook(vt[slot]); else Log("depth tracking hook %s failed: %s", nm, MH_StatusToString(s));
 		};
-		hook(dvt, slot_Device_CreateCommittedResource(), reinterpret_cast<void*>(&hkCCR), reinterpret_cast<void**>(&oCCR), "CreateCommittedResource");
-		hook(dvt, slot_Device_CreatePlacedResource(), reinterpret_cast<void*>(&hkCPR), reinterpret_cast<void**>(&oCPR), "CreatePlacedResource");
-		hook(dvt4, slot_Device4_CreateCommittedResource1(), reinterpret_cast<void*>(&hkCCR1), reinterpret_cast<void**>(&oCCR1), "CreateCommittedResource1");
-		hook(dvt8, slot_Device8_CreateCommittedResource2(), reinterpret_cast<void*>(&hkCCR2), reinterpret_cast<void**>(&oCCR2), "CreateCommittedResource2");
-		hook(dvt8, slot_Device8_CreatePlacedResource1(), reinterpret_cast<void*>(&hkCPR1), reinterpret_cast<void**>(&oCPR1), "CreatePlacedResource1");
+		hook(dvt, slot_Device_CreateCommittedResource(), reinterpret_cast<void*>(&CreateHook<oCCR, CCR_t>::Detour), reinterpret_cast<void**>(&oCCR), "CreateCommittedResource");
+		hook(dvt, slot_Device_CreatePlacedResource(), reinterpret_cast<void*>(&CreateHook<oCPR, CPR_t>::Detour), reinterpret_cast<void**>(&oCPR), "CreatePlacedResource");
+		hook(dvt4, slot_Device4_CreateCommittedResource1(), reinterpret_cast<void*>(&CreateHook<oCCR1, CCR1_t>::Detour), reinterpret_cast<void**>(&oCCR1), "CreateCommittedResource1");
+		hook(dvt8, slot_Device8_CreateCommittedResource2(), reinterpret_cast<void*>(&CreateHook<oCCR2, CCR2_t>::Detour), reinterpret_cast<void**>(&oCCR2), "CreateCommittedResource2");
+		hook(dvt8, slot_Device8_CreatePlacedResource1(), reinterpret_cast<void*>(&CreateHook<oCPR1, CPR1_t>::Detour), reinterpret_cast<void**>(&oCPR1), "CreatePlacedResource1");
 		dev->Release();
 		return true;
 	}

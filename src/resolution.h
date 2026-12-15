@@ -19,14 +19,18 @@ namespace rs
         { "6K (6144)", 6144, 3456 },
         { "8K UHD", 7680, 4320 },
     };
+    // Squared relative size error of (w,h) against a target size (tw,th): the distance used to rank resolutions and depth textures.
+    inline double RelErr2(double w, double h, double tw, double th)
+    {
+        const double dx = (w - tw) / tw, dy = (h - th) / th;
+        return dx * dx + dy * dy;
+    }
     inline const ResolutionPreset& NearestResolution(float width, float height)
     {
         const ResolutionPreset* best = &kResolutionPresets[0];
         double score = 1e100;
         for (const auto& preset : kResolutionPresets) {
-            const double dx = (static_cast<double>(width) - preset.width) / preset.width;
-            const double dy = (static_cast<double>(height) - preset.height) / preset.height;
-            const double distance = dx * dx + dy * dy;
+            const double distance = RelErr2(width, height, preset.width, preset.height);
             if (distance < score) { score = distance; best = &preset; }
         }
         return *best;

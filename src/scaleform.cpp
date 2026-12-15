@@ -2,10 +2,12 @@
 #include "scaleform.h"
 #include "addr.h"
 #include "log.h"
+#include "saferead.h"
 
 #include <windows.h>
 #include <atomic>
 #include <cstdio>
+#include <mutex>
 
 namespace rs::gfx
 {
@@ -54,13 +56,6 @@ namespace rs::gfx
 		}
 
 		// ---- guarded calls (plain data only: __try cannot sit in a function that has destructors)
-		template <class T>
-		bool Read(std::uintptr_t a, T& out)
-		{
-			__try { std::memcpy(&out, reinterpret_cast<const void*>(a), sizeof(T)); return true; }
-			__except (EXCEPTION_EXECUTE_HANDLER) { return false; }
-		}
-
 		bool GuardedGet(void* oi, void* data, const char* name, Value& out, bool dobj)
 		{
 			std::memset(&out, 0, sizeof(out));
@@ -91,7 +86,7 @@ namespace rs::gfx
 		{
 			std::memset(&out, 0, sizeof(out));
 			std::uintptr_t vtable = 0, fn = 0;
-			if (!Read(reinterpret_cast<std::uintptr_t>(root), vtable) || !Read(vtable + 8ull * kCreateObjectSlot, fn) || !fn) return false;
+			if (!rs::SafeRead(reinterpret_cast<std::uintptr_t>(root), vtable) || !rs::SafeRead(vtable + 8ull * kCreateObjectSlot, fn) || !fn) return false;
 			__try { reinterpret_cast<CreateObjectFn>(fn)(root, &out, className, args, count); return true; }
 			__except (OnFault(GetExceptionInformation(), "CreateObject")) { return false; }
 		}
@@ -115,7 +110,7 @@ namespace rs::gfx
 			const std::uintptr_t m = reinterpret_cast<std::uintptr_t>(menu);
 			std::uintptr_t i = 0, d = 0;
 			std::int32_t type = 0;
-			if (!Read(m + kMenuObj + 0x10, i) || !Read(m + kMenuObj + 0x18, type) || !Read(m + kMenuObj + 0x20, d) || !i || !d) return false;
+			if (!rs::SafeRead(m + kMenuObj + 0x10, i) || !rs::SafeRead(m + kMenuObj + 0x18, type) || !rs::SafeRead(m + kMenuObj + 0x20, d) || !i || !d) return false;
 			oi = reinterpret_cast<void*>(i);
 			data = reinterpret_cast<void*>(d);
 			dobj = (type & 0x8F) == 10;
@@ -174,22 +169,44 @@ namespace rs::gfx
 
 	void* FindMenu(const char* rttiName)
 	{
-		static std::uintptr_t s_ui = 0;
-		if (!s_ui) {
-			const std::uintptr_t global = addr::Resolve(addr::UiGlobal);
-			std::uintptr_t p = 0;
-			if (global && addr::ReadPtr(global, p)) s_ui = p;
-		}
+		// The address of the UI object is resolved once, its pointer is read every call (the object may be rebuilt).
+		static std::uintptr_t s_global = 0;
+		if (!s_global) s_global = addr::Resolve(addr::UiGlobal);
+		std::uintptr_t ui = 0;
+		if (!s_global || !addr::ReadPtr(s_global, ui) || !ui) return nullptr;
 		std::uintptr_t count = 0, array = 0;
-		if (!s_ui || !addr::ReadPtr(s_ui + 0x430, count) || !addr::ReadPtr(s_ui + 0x438, array) || !array) return nullptr;
+		if (!addr::ReadPtr(ui + 0x430, count) || !addr::ReadPtr(ui + 0x438, array) || !array) return nullptr;
 		const unsigned n = static_cast<unsigned>(count & 0xFFFFFFFFu);
 		if (n > 32) return nullptr;
+
+		// The RTTI name of a menu is a string walk through the game's metadata; a menu class never changes its vtable, so each class is looked up once:
+		// per wanted name the vtable that matched, and the vtables that did not (a few dozen menu classes at most).
+		struct Cache { const char* name = nullptr; std::uintptr_t hit = 0; std::uintptr_t miss[48]; int nMiss = 0; };
+		static Cache s_cache[4];
+		static std::mutex s_cacheLock;   // FindMenu runs on the map thread and the scanner thread
+		std::lock_guard<std::mutex> guard(s_cacheLock);
+		Cache* c = nullptr;
+		for (Cache& e : s_cache) { if (e.name && std::strcmp(e.name, rttiName) == 0) { c = &e; break; } }
+		if (!c) for (Cache& e : s_cache) { if (!e.name) { e.name = rttiName; c = &e; break; } }   // rttiName is a string literal at every call site
+
 		for (unsigned i = 0; i < n; ++i) {
-			std::uintptr_t menu = 0;
-			char name[96];
+			std::uintptr_t menu = 0, vtable = 0;
 			if (!addr::ReadPtr(array + 8ull * i, menu) || !menu) continue;
+			if (c) {
+				if (!addr::ReadPtr(menu, vtable) || !vtable) continue;
+				if (vtable == c->hit) return reinterpret_cast<void*>(menu);
+				bool known = false;
+				for (int m = 0; m < c->nMiss && !known; ++m) known = c->miss[m] == vtable;
+				if (known) continue;
+			}
+			char name[96]{};
 			addr::RttiNameOf(menu, name, sizeof(name));
-			if (std::strcmp(name, rttiName) == 0) return reinterpret_cast<void*>(menu);
+			const bool match = std::strcmp(name, rttiName) == 0;
+			if (c && name[0]) {   // an unreadable name is not remembered
+				if (match) c->hit = vtable;
+				else if (c->nMiss < 48) c->miss[c->nMiss++] = vtable;
+			}
+			if (match) return reinterpret_cast<void*>(menu);
 		}
 		return nullptr;
 	}
@@ -330,7 +347,7 @@ namespace rs::gfx
 		Release(m_v);
 		const std::uintptr_t m = reinterpret_cast<std::uintptr_t>(menu);
 		std::uintptr_t movie = 0, root = 0;
-		if (!Read(m + kUiMovie, movie) || !movie || !Read(movie + kMovieRoot, root) || !root) return false;
+		if (!rs::SafeRead(m + kUiMovie, movie) || !movie || !rs::SafeRead(movie + kMovieRoot, root) || !root) return false;
 		char name[120];
 		addr::RttiNameOf(root, name, sizeof(name));
 		if (!std::strstr(name, "MovieRoot")) return false;   // not the layout we know: do not call into it

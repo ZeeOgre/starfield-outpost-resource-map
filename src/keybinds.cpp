@@ -8,6 +8,7 @@
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 
 namespace rs
@@ -60,18 +61,40 @@ namespace rs
 			return false;
 		}
 
-		// Controller button names -> XInput bit (LT and RT are the triggers and handled separately).
-		struct PadNamed { const char* name; unsigned short bit; bool lt, rt; };
-		const PadNamed kPad[] = {
-			{ "lb", 0x0100, false, false }, { "rb", 0x0200, false, false }, { "lt", 0, true, false }, { "rt", 0, false, true },
-			{ "l1", 0x0100, false, false }, { "r1", 0x0200, false, false }, { "l2", 0, true, false }, { "r2", 0, false, true },
-			{ "lshoulder", 0x0100, false, false }, { "rshoulder", 0x0200, false, false },
-			{ "a", 0x1000, false, false }, { "b", 0x2000, false, false }, { "x", 0x4000, false, false }, { "y", 0x8000, false, false },
-			{ "start", 0x0010, false, false }, { "menu", 0x0010, false, false }, { "back", 0x0020, false, false }, { "view", 0x0020, false, false }, { "select", 0x0020, false, false },
-			{ "l3", 0x0040, false, false }, { "r3", 0x0080, false, false }, { "lthumb", 0x0040, false, false }, { "rthumb", 0x0080, false, false },
-			{ "dpad_up", 0x0001, false, false }, { "dpad_down", 0x0002, false, false }, { "dpad_left", 0x0004, false, false }, { "dpad_right", 0x0008, false, false },
-			{ "up", 0x0001, false, false }, { "down", 0x0002, false, false }, { "left", 0x0004, false, false }, { "right", 0x0008, false, false },
+		// The one table of controller buttons (LT and RT are the triggers and handled separately from the button bits): the XInput bit, its Xbox / PlayStation name and the letter the
+		// game's controller-button font draws for it. They are shown in this order. The font (measured from the game's own: "Genesis Controller  Buttons") has an icon for every letter:
+		// A B C D = A B X Y, G = LB, L = RB, I = LT, N = RT, H / M = left / right stick click, O = menu, E = view; PlayStation: g m j o = L1 R1 L2 R2, a b c d = cross triangle square circle,
+		// f / l = L3 / R3, e = share; T U V W = arrows left right down up.
+		struct PadShown { unsigned short bit; bool lt, rt; const char* xbox; const char* ps; char xboxGlyph, psGlyph; };
+		const PadShown kShown[] = {
+			{ 0x0100, false, false, "LB", "L1", 'G', 'g' }, { 0x0200, false, false, "RB", "R1", 'L', 'm' },
+			{ 0, true, false, "LT", "L2", 'I', 'j' }, { 0, false, true, "RT", "R2", 'N', 'o' },
+			{ 0x1000, false, false, "A", "Cross", 'A', 'a' }, { 0x2000, false, false, "B", "Circle", 'B', 'd' },
+			{ 0x4000, false, false, "X", "Square", 'C', 'c' }, { 0x8000, false, false, "Y", "Triangle", 'D', 'b' },
+			{ 0x0010, false, false, "Menu", "Options", 'O', 'O' }, { 0x0020, false, false, "View", "Share", 'E', 'e' },
+			{ 0x0040, false, false, "L3", "L3", 'H', 'f' }, { 0x0080, false, false, "R3", "R3", 'M', 'l' },
+			{ 0x0001, false, false, "D-pad Up", "D-pad Up", 'W', 'W' }, { 0x0002, false, false, "D-pad Down", "D-pad Down", 'V', 'V' },
+			{ 0x0004, false, false, "D-pad Left", "D-pad Left", 'T', 'T' }, { 0x0008, false, false, "D-pad Right", "D-pad Right", 'U', 'U' },
 		};
+
+		// Other spellings accepted in controls.ini (the lower case Xbox names above are accepted too), each pointing at the Xbox name of its entry.
+		struct PadAlias { const char* name; const char* shown; };
+		const PadAlias kPadAlias[] = {
+			{ "l1", "LB" }, { "r1", "RB" }, { "l2", "LT" }, { "r2", "RT" }, { "lshoulder", "LB" }, { "rshoulder", "RB" },
+			{ "start", "Menu" }, { "back", "View" }, { "select", "View" }, { "lthumb", "L3" }, { "rthumb", "R3" },
+			{ "dpad_up", "D-pad Up" }, { "dpad_down", "D-pad Down" }, { "dpad_left", "D-pad Left" }, { "dpad_right", "D-pad Right" },
+			{ "up", "D-pad Up" }, { "down", "D-pad Down" }, { "left", "D-pad Left" }, { "right", "D-pad Right" },
+		};
+
+		const PadShown* FindPadButton(const std::string& tok)
+		{
+			for (const PadShown& p : kShown) if (tok == Lower(p.xbox)) return &p;
+			for (const PadAlias& a : kPadAlias) {
+				if (tok != a.name) continue;
+				for (const PadShown& p : kShown) if (!std::strcmp(p.xbox, a.shown)) return &p;
+			}
+			return nullptr;
+		}
 
 		// "LB+LT", "R3", "none": at most three buttons joined with +. False when a name is unknown (the caller keeps its default).
 		bool ParsePadBind(const std::string& text, PadBind& out)
@@ -83,9 +106,9 @@ namespace rs
 			while (pos <= s.size()) {
 				const size_t plus = s.find('+', pos);
 				const std::string tok = Trim(s.substr(pos, plus == std::string::npos ? std::string::npos : plus - pos));
-				bool found = false;
-				for (const PadNamed& n : kPad) if (tok == n.name) { b.buttons |= n.bit; b.lt = b.lt || n.lt; b.rt = b.rt || n.rt; found = true; break; }
-				if (!found || ++parts > 3) return false;
+				const PadShown* n = FindPadButton(tok);
+				if (!n || ++parts > 3) return false;
+				b.buttons |= n->bit; b.lt = b.lt || n->lt; b.rt = b.rt || n->rt;
 				if (plus == std::string::npos) break;
 				pos = plus + 1;
 			}
@@ -138,23 +161,8 @@ namespace rs
 		return b;
 	}
 
-	// Every button a binding can hold, in the order they are shown: its Xbox / PlayStation name and the letter the game's controller-button font draws for it.
-	// The font (measured from the game's own: "Genesis Controller  Buttons") has an icon for every letter: A B C D = A B X Y, G = LB, L = RB, I = LT, N = RT, H / M = left / right stick click,
-	// O = menu, E = view; PlayStation: g m j o = L1 R1 L2 R2, a b c d = cross triangle square circle, f / l = L3 / R3, e = share; T U V W = arrows left right down up.
 	namespace
 	{
-		struct PadShown { unsigned short bit; bool lt, rt; const char* xbox; const char* ps; char xboxGlyph, psGlyph; };
-		const PadShown kShown[] = {
-			{ 0x0100, false, false, "LB", "L1", 'G', 'g' }, { 0x0200, false, false, "RB", "R1", 'L', 'm' },
-			{ 0, true, false, "LT", "L2", 'I', 'j' }, { 0, false, true, "RT", "R2", 'N', 'o' },
-			{ 0x1000, false, false, "A", "Cross", 'A', 'a' }, { 0x2000, false, false, "B", "Circle", 'B', 'd' },
-			{ 0x4000, false, false, "X", "Square", 'C', 'c' }, { 0x8000, false, false, "Y", "Triangle", 'D', 'b' },
-			{ 0x0010, false, false, "Menu", "Options", 'O', 'O' }, { 0x0020, false, false, "View", "Share", 'E', 'e' },
-			{ 0x0040, false, false, "L3", "L3", 'H', 'f' }, { 0x0080, false, false, "R3", "R3", 'M', 'l' },
-			{ 0x0001, false, false, "D-pad Up", "D-pad Up", 'W', 'W' }, { 0x0002, false, false, "D-pad Down", "D-pad Down", 'V', 'V' },
-			{ 0x0004, false, false, "D-pad Left", "D-pad Left", 'T', 'T' }, { 0x0008, false, false, "D-pad Right", "D-pad Right", 'U', 'U' },
-		};
-
 		// the binding written with one piece per button, joined with "+"
 		template <class Piece>
 		std::string JoinPad(const PadBind& b, Piece piece)
@@ -199,8 +207,9 @@ namespace rs
 			const std::string name = Lower(Trim(line.substr(0, eq))), value = Trim(line.substr(eq + 1));
 			if (name.rfind("pad_", 0) == 0) {   // controller settings; a bad value keeps that one default and never touches the keyboard keys
 				PadKeys& p = g_keys.pad;
-				PadBind* bind = name == "pad_panel" ? &p.panel : name == "pad_minimap" ? &p.miniMap : name == "pad_zoomin" ? &p.zoomIn
-					: name == "pad_zoomout" ? &p.zoomOut : name == "pad_cycle" ? &p.cycle : name == "pad_surface" ? &p.surface : nullptr;
+				static const char* const kBindNames[kPadBindCount] = { "pad_panel", "pad_minimap", "pad_zoomin", "pad_zoomout", "pad_cycle", "pad_surface" };   // lower case, in the order of kPadBinds
+				PadBind* bind = nullptr;
+				for (int i = 0; i < kPadBindCount && !bind; ++i) if (name == kBindNames[i]) bind = &(p.*kPadBinds[i]);
 				const int num = std::atoi(value.c_str());
 				if (bind) { PadBind b; if (ParsePadBind(value, b)) *bind = b; else Log("keys: \"%s\" is not a controller binding (setting \"%s\"), keeping the default", value.c_str(), name.c_str()); }
 				else if (name == "pad_enabled") p.enabled = num != 0;

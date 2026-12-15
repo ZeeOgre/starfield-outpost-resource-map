@@ -10,13 +10,18 @@ set(DEPS "${CMAKE_CURRENT_SOURCE_DIR}/../deps" CACHE PATH "Folder holding imgui 
 set(CORE_SOURCES
   src/beacon.cpp
   src/addr.cpp
+  src/log.cpp
   src/camera.cpp
   src/gamepad.cpp
   src/keybinds.cpp
   src/menuui.cpp
   src/scaleform.cpp
   src/overlay.cpp
+  src/terrainbatch.cpp
+  src/settings.cpp
   src/resources.cpp
+  src/resources_coords.cpp
+  src/biomes.cpp
   src/surfacemap.cpp
   src/depthcap.cpp
   src/vt.c
@@ -44,7 +49,7 @@ set(PLUGIN_TARGETS OutpostResourceMap)   # targets that get the common include/d
 
 if(HOT_RELOAD)
   add_library(OutpostResourceMapCore SHARED src/core_exports.cpp ${CORE_SOURCES})
-  add_library(OutpostResourceMapDev SHARED src/dev/stub.cpp)
+  add_library(OutpostResourceMapDev SHARED src/dev/stub.cpp src/log.cpp)
   set(CORE_DLL_PATH "${CMAKE_BINARY_DIR}/Release/OutpostResourceMapCore.dll")
   configure_file(src/dev/core_path.h.in ${CMAKE_BINARY_DIR}/generated/core_path.h @ONLY)
   target_include_directories(OutpostResourceMapDev PRIVATE src ${CMAKE_BINARY_DIR}/generated)

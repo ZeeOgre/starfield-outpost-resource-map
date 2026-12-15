@@ -1,4 +1,5 @@
 #include "overlay.h"
+#include "overlay_internal.h"
 #include "resources.h"
 #include "beacon.h"
 #include "surfacemap.h"
@@ -38,6 +39,17 @@
 
 namespace rs
 {
+	namespace ov
+	{
+		bool  g_panelOn = false;
+		bool  g_miniVisible = false;
+		float g_zoomMini = -1.f;
+		std::atomic<bool> g_smEnabled{ true };
+		bool  g_mapCoordinates = false, g_coordinateDMS = false;
+		float g_miniInner = 0.f, g_miniOuter = -1.f, g_overlayInner = 0.f, g_overlayOuter = -1.f;
+	}
+	using namespace ov;
+
 	namespace
 	{
 		using PresentFn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT, UINT);
@@ -49,301 +61,6 @@ namespace rs
 			for (const auto& preset : kResolutionPresets)
 				if (w == preset.width && h == preset.height) return preset.name;
 			return "nonstandard output";
-		}
-
-		using CompositeFn = void (*)(void*, void*, void*);
-		using FindPassResourceFn = const unsigned char* (*)(void*, const void*);
-		CompositeFn originalComposite = nullptr;
-		FindPassResourceFn findPassResource = nullptr;
-
-		// Verified from the two input lookups and viewport setup in the 1.16.244 composite.
-		// Sample the read-only graph on its recording thread. Never retain a graph pointer.
-		void TraceComposite(void* pass)
-		{
-			static std::atomic<ULONGLONG> nextSample{ 0 };
-			auto due = nextSample.load(std::memory_order_relaxed);
-			const auto now = GetTickCount64();
-			if (now < due || !nextSample.compare_exchange_strong(due, now + 5000)) return;
-			__try {
-				auto* args = static_cast<void**>(pass);
-				auto* desc = static_cast<unsigned char*>(args[0]);
-				auto* entries = desc + 0x10;
-				if (*reinterpret_cast<const int*>(desc + 8) >= 0)
-					entries = *reinterpret_cast<unsigned char**>(entries);
-				const auto* ui = findPassResource(args[1], entries);
-				const auto* output = findPassResource(args[1], entries + 0x20);
-				if (ui && output) {
-					RS_VERBOSE_LOG("surface composite: UI input=%p output=%p outputSize=%ux%u RTV table=%p",
-						static_cast<const void*>(ui), static_cast<const void*>(output),
-						*reinterpret_cast<const UINT*>(output + 0x14), *reinterpret_cast<const UINT*>(output + 0x18),
-						*reinterpret_cast<void* const*>(output + 8));
-				} else {
-					RS_VERBOSE_LOG("surface composite: graph input available=%d output available=%d", ui != nullptr, output != nullptr);
-				}
-			} __except (EXCEPTION_EXECUTE_HANDLER) {
-				nextSample.store(~ULONGLONG{0});
-				Log("surface composite: graph trace unavailable, disabling trace");
-			}
-		}
-
-		struct SmQuad { ImVec2 p[4]; ImU32 col; };
-		static_assert(sizeof(SmQuad) == 36); // StructuredBuffer stride, including packed ImGui RGBA
-		using Microsoft::WRL::ComPtr;
-		ComPtr<ID3D12RootSignature> terrainRoot;
-		ComPtr<ID3D12PipelineState> terrainPipeline;
-		std::atomic<bool> terrainFailed{ false };
-		// A reservation is valid for one Present interval. Lifecycle changes retire old acknowledgements.
-		std::atomic<UINT64> terrainFrame{ 1 }, terrainDrawn{ 0 };
-		UINT outputWidth = 0, outputHeight = 0;
-		bool compatibleOutput = false;
-		void CheckOutput(const D3D12_RESOURCE_DESC& bb)
-		{
-			outputWidth = static_cast<UINT>(bb.Width);
-			outputHeight = bb.Height;
-			compatibleOutput = bb.Format == DXGI_FORMAT_R8G8B8A8_UNORM && bb.SampleDesc.Count == 1 && bb.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-		}
-
-		// Present publishes an immutable upload. A recorded list may not have reached
-		// ExecuteCommandLists yet, so a Present fence alone cannot retire that upload.
-		struct TerrainBatch {
-			ComPtr<ID3D12Resource> upload;
-			ComPtr<ID3D12Fence> fence;
-			ComPtr<ID3D12CommandQueue> queue;
-			UINT64 value = 0;
-			UINT count = 0, width = 0, height = 0;
-			bool preUI = false;
-			int generation = -1;
-			bool busy = false;
-			ID3D12CommandList* recording = nullptr; // identity only, never dereferenced
-		};
-		std::array<TerrainBatch, 6> terrainPool;
-		std::mutex terrainMutex;
-		TerrainBatch* terrainCurrent = nullptr;
-		std::atomic<bool> terrainPublished{ false };
-		bool terrainWanted = false; // Present thread only
-		bool drawPresentBatch = false;
-		std::atomic<unsigned> terrainPending{ 0 };
-
-		bool BuildTerrainPipeline(ID3D12Device* device)
-		{
-			D3D12_ROOT_PARAMETER params[2]{};
-			params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
-			params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_VERTEX;
-			params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-			params[1].Constants.Num32BitValues = 2;
-			params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_VERTEX;
-			D3D12_ROOT_SIGNATURE_DESC root{ 2, params };
-			ComPtr<ID3DBlob> serialized, vs, ps;
-			constexpr char shader[] = R"(
-				struct Quad { float2 p[4]; uint rgba; };
-				StructuredBuffer<Quad> quads : register(t0);
-				cbuffer Projection : register(b0) { float2 pixelScale; }
-				struct Vertex { float4 pos : SV_Position; float4 color : COLOR; };
-				Vertex VS(uint id : SV_VertexID, uint instance : SV_InstanceID) {
-					Vertex v;
-					Quad q = quads[instance];
-					uint rgba = q.rgba;
-					float2 p = q.p[id < 2 ? id : 5 - id];
-					v.pos = float4(p * pixelScale + float2(-1, 1), 0, 1);
-					v.color = float4(rgba & 255, (rgba >> 8) & 255, (rgba >> 16) & 255, rgba >> 24) / 255.0;
-					return v;
-				}
-				float4 PS(Vertex v) : SV_Target { return v.color; }
-			)";
-			if (FAILED(D3D12SerializeRootSignature(&root, D3D_ROOT_SIGNATURE_VERSION_1, &serialized, nullptr))
-				|| FAILED(device->CreateRootSignature(0, serialized->GetBufferPointer(), serialized->GetBufferSize(), IID_PPV_ARGS(&terrainRoot)))
-				|| FAILED(D3DCompile(shader, sizeof(shader)-1, nullptr, nullptr, nullptr, "VS", "vs_5_0", 0, 0, &vs, nullptr))
-				|| FAILED(D3DCompile(shader, sizeof(shader)-1, nullptr, nullptr, nullptr, "PS", "ps_5_0", 0, 0, &ps, nullptr))) return false;
-			D3D12_GRAPHICS_PIPELINE_STATE_DESC p{};
-			p.pRootSignature = terrainRoot.Get();
-			p.VS = {vs->GetBufferPointer(), vs->GetBufferSize()};
-			p.PS = {ps->GetBufferPointer(), ps->GetBufferSize()};
-			p.SampleMask = UINT_MAX;
-			p.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
-			p.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
-			p.RasterizerState.DepthClipEnable = TRUE;
-			p.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
-			p.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
-			p.NumRenderTargets = 1;
-			p.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
-			p.SampleDesc.Count = 1;
-			auto& b = p.BlendState.RenderTarget[0];
-			b.BlendEnable = TRUE;
-			b.SrcBlend = D3D12_BLEND_SRC_ALPHA;
-			b.DestBlend = D3D12_BLEND_INV_SRC_ALPHA;
-			b.BlendOp = D3D12_BLEND_OP_ADD;
-			b.SrcBlendAlpha = D3D12_BLEND_ONE;
-			b.DestBlendAlpha = D3D12_BLEND_ZERO;
-			b.BlendOpAlpha = D3D12_BLEND_OP_ADD;
-			b.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_RED | D3D12_COLOR_WRITE_ENABLE_GREEN | D3D12_COLOR_WRITE_ENABLE_BLUE;
-			return SUCCEEDED(device->CreateGraphicsPipelineState(&p, IID_PPV_ARGS(&terrainPipeline)));
-		}
-
-		void InvalidateTerrain()
-		{
-			std::lock_guard guard(terrainMutex);
-			terrainCurrent = nullptr;
-			terrainPublished = false;
-			++terrainFrame;
-		}
-
-		// Present is the only writer. Unpublish before choosing a slot. The native
-		// recorder reserves it under the same lock, then records without the lock.
-		bool PublishTerrain(ID3D12Device* device, const std::vector<SmQuad>& quads, int generation, bool preUI)
-		{
-			TerrainBatch* batch = nullptr;
-			{
-				std::lock_guard guard(terrainMutex);
-				terrainCurrent = nullptr;
-				for (auto& slot : terrainPool) {
-					if (slot.busy) continue;
-					if (slot.value) {
-						const auto done = slot.fence->GetCompletedValue();
-						if (done == UINT64_MAX || done < slot.value) continue;
-					}
-					batch = &slot;
-					break;
-				}
-			}
-			if (!batch) {
-				terrainPublished = false;
-				return true; // pool busy, use Present and retry on the next frame
-			}
-			if (!terrainPipeline && !BuildTerrainPipeline(device)) return false;
-			if (!batch->fence && FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&batch->fence)))) return false;
-			const size_t bytes = quads.size() * sizeof(SmQuad);
-			if (!batch->upload || batch->upload->GetDesc().Width < bytes) {
-				D3D12_HEAP_PROPERTIES heap{};
-				heap.Type = D3D12_HEAP_TYPE_UPLOAD;
-				heap.CreationNodeMask = heap.VisibleNodeMask = 1;
-				D3D12_RESOURCE_DESC desc{};
-				desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-				desc.Width = (bytes + 65535) & ~UINT64(65535);
-				desc.Height = desc.DepthOrArraySize = desc.MipLevels = desc.SampleDesc.Count = 1;
-				desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-				batch->upload.Reset();
-				if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
-					D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&batch->upload)))) return false;
-			}
-			void* mapped = nullptr;
-			const D3D12_RANGE read{ 0, 0 };
-			if (FAILED(batch->upload->Map(0, &read, &mapped))) return false;
-			std::memcpy(mapped, quads.data(), bytes);
-			batch->upload->Unmap(0, nullptr);
-			batch->count = static_cast<UINT>(quads.size());
-			batch->generation = generation;
-			batch->preUI = preUI;
-			batch->width = outputWidth; batch->height = outputHeight;
-			std::lock_guard guard(terrainMutex);
-			terrainCurrent = batch;
-			terrainPublished = true;
-			return true;
-		}
-
-		TerrainBatch* ReserveTerrain(ID3D12CommandList* list, bool preUI, UINT w = 0, UINT h = 0, UINT64 frame = 0)
-		{
-			std::lock_guard guard(terrainMutex);
-			auto* batch = terrainCurrent;
-			if (!batch || batch->preUI != preUI || batch->generation != MapGeneration() || batch->busy) return nullptr;
-			if (preUI && (batch->width != w || batch->height != h || frame != terrainFrame || terrainDrawn == frame)) return nullptr;
-			batch->busy = true;
-			batch->recording = list;
-			++terrainPending;
-			return batch;
-		}
-
-		// Match before forwarding. A game thread can reset/reuse the list as soon
-		// as ExecuteCommandLists returns. Keep the upload reserved through Signal.
-		using TerrainSubmissions = std::array<TerrainBatch*, terrainPool.size()>;
-		void MatchTerrainLists(TerrainSubmissions& submitted, UINT count, ID3D12CommandList* const* lists)
-		{
-			std::lock_guard guard(terrainMutex);
-			size_t i = 0;
-			for (auto& slot : terrainPool) {
-				if (!slot.recording || std::find(lists, lists + count, slot.recording) == lists + count) continue;
-				submitted[i++] = &slot;
-				slot.recording = nullptr;
-				--terrainPending;
-			}
-		}
-
-		void TerrainSubmitted(ID3D12CommandQueue* queue, const TerrainSubmissions& submitted)
-		{
-			for (auto* batch : submitted) {
-				if (!batch) break;
-				// Consecutive reads of immutable data are ordered on one queue.
-				// A different queue cannot supersede an unfinished fence.
-				if ((batch->queue && batch->queue.Get() != queue && batch->fence->GetCompletedValue() != batch->value)
-					|| FAILED(queue->Signal(batch->fence.Get(), ++batch->value))) {
-					if (!terrainFailed.exchange(true)) Log("surface composite: unconfirmed terrain submission, retaining GPU resources");
-					continue; // busy remains set, preventing reuse and unload
-				}
-				if (batch->queue.Get() != queue) batch->queue = queue;
-				std::lock_guard guard(terrainMutex);
-				batch->busy = false;
-			}
-		}
-
-		void RecordTerrain(ID3D12GraphicsCommandList* list, const TerrainBatch& batch, UINT w, UINT h)
-		{
-			const D3D12_VIEWPORT viewport{ 0.f, 0.f, float(w), float(h), 0.f, 1.f };
-			const D3D12_RECT scissor{ 0, 0, LONG(w), LONG(h) };
-			list->RSSetViewports(1, &viewport);
-			list->RSSetScissorRects(1, &scissor);
-			list->SetGraphicsRootSignature(terrainRoot.Get());
-			list->SetPipelineState(terrainPipeline.Get());
-			list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
-			list->SetGraphicsRootShaderResourceView(0, batch.upload->GetGPUVirtualAddress());
-			const float scale[] = { 2.f / w, -2.f / h };
-			list->SetGraphicsRoot32BitConstants(1, 2, scale, 0);
-			list->DrawInstanced(4, batch.count, 0, 0);
-		}
-
-		void DrawCompositeTerrain(void* graph, void* pass)
-		{
-			if (terrainFailed.load() || !terrainPublished.load()) return;
-			const auto frame = terrainFrame.load();
-			__try {
-				auto* args = static_cast<void**>(pass);
-				auto* desc = static_cast<unsigned char*>(args[0]);
-				auto* entries = desc + 0x10;
-				if (*reinterpret_cast<const int*>(desc + 8) >= 0)
-					entries = *reinterpret_cast<unsigned char**>(entries);
-				const auto* output = findPassResource(args[1], entries + 0x20);
-				if (!output) return;
-				const UINT w = *reinterpret_cast<const UINT*>(output + 0x14);
-				const UINT h = *reinterpret_cast<const UINT*>(output + 0x18);
-				if (!w || !h || !findPassResource(args[1], entries)) return; // require the native movie input too
-				const auto* rtv = *reinterpret_cast<const D3D12_CPU_DESCRIPTOR_HANDLE* const*>(output + 8);
-				using GraphContextFn = const unsigned char* (*)(void*);
-				const auto context = reinterpret_cast<GraphContextFn>(addr::Resolve(addr::RenderGraphContext));
-				if (!rtv || !rtv->ptr || !context) return;
-				const auto* data = context(graph);
-				if (!data) return;
-				auto* list = *reinterpret_cast<ID3D12GraphicsCommandList* const*>(data + 0x60);
-				if (!list || list->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) return;
-				const auto* batch = ReserveTerrain(list, true, w, h, frame);
-				if (!batch) return;
-				list->OMSetRenderTargets(1, rtv, FALSE, nullptr);
-				RecordTerrain(list, *batch, w, h);
-				terrainDrawn = frame;
-				static std::atomic<bool> logged{ false };
-				if (!logged.exchange(true)) Log("surface composite: recorded pre-UI terrain (%u quads, 1 draw)", batch->count);
-			} __except (EXCEPTION_EXECUTE_HANDLER) {
-				terrainFailed = true;
-				terrainDrawn = 0;
-				Log("surface composite: terrain draw disabled after a fault");
-			}
-		}
-
-		void HookComposite(void* renderer, void* graph, void* pass)
-		{
-			InFlight inflight;
-			if (!g_stopping && OverlaySurfaceOn() && SurfaceMapOpen()) {
-				if (VerboseLogsEnabled()) TraceComposite(pass);
-				DrawCompositeTerrain(graph, pass);
-			}
-			originalComposite(renderer, graph, pass);
 		}
 
 		PresentFn oPresent = nullptr;
@@ -372,36 +89,14 @@ namespace rs
 		UINT64                       g_fenceCounter = 0;
 		std::vector<Frame>           g_frames;
 		UINT                         g_rtvInc = 0;
+		ComPtr<IDXGISwapChain3>      g_sc3;          // cached interface of the swapchain Present is called on
+		IDXGISwapChain*              g_scOwner = nullptr;   // identity of that swapchain (the pointer, not a reference)
 		HWND                         g_hwnd = nullptr;
 		DXGI_FORMAT                  g_fmt = DXGI_FORMAT_R8G8B8A8_UNORM;
 
-		bool     g_panelOn = false;          // the Outpost Resources panel (off by default)
-		bool     g_miniVisible = false;
-		float    g_zoomMini = -1.f;          // half-width of the mini map in metres (zoom keys)
-		std::atomic<bool> g_smEnabled{ true };   // draw resources over the in-game Surface Map (also switched by the game-menu button on the UI thread)
 		bool     g_smActive = false;          // surface map open (and the overlay on) this frame
-		bool g_mapCoordinates = false, g_coordinateDMS = false;
 		Snapshot g_snap;
 
-		// ---- settings: which views are open, remembered in Documents\My Games\Starfield\SFSE\OutpostResourceMap\settings.ini
-		// so they come back after a restart and after a hot reload. Written only when something changed; a missing or damaged file means defaults.
-		struct Settings { bool panel = false, mini = false, surface = true; float zoom = -1.f; float miniInner = 0.f, miniOuter = -1.f, overlayInner = 0.f, overlayOuter = -1.f; bool verbose = false, gameColors = true, mapCoordinates = false, coordinateDMS = false, biome = false; };
-		Settings g_savedSettings;
-		float g_miniInner = 0.f, g_miniOuter = -1.f, g_overlayInner = 0.f, g_overlayOuter = -1.f;
-		Settings CurrentSettings() { return { g_panelOn, g_miniVisible, g_smEnabled, g_zoomMini, g_miniInner, g_miniOuter, g_overlayInner, g_overlayOuter, VerboseLogsEnabled(), UseGameResourceColors(), g_mapCoordinates, g_coordinateDMS, BiomeOverlayEnabled() }; }
-		std::filesystem::path SettingsPath() { return DataDir() / L"settings.ini"; }
-
-		// Reject malformed/non-finite numbers; invalid settings retain their current default/value.
-		bool ParseSettingNumber(const std::string& text, float& value)
-		{
-			char* end = nullptr;
-			const float v = std::strtof(text.c_str(), &end);
-			if (end == text.c_str() || !std::isfinite(v)) return false;
-			while (*end && std::isspace(static_cast<unsigned char>(*end))) ++end;
-			if (*end) return false;
-			value = v;
-			return true;
-		}
 		BeaconRadius g_beaconRadius;
 		float RingRadius(float configured)
 		{
@@ -427,78 +122,27 @@ namespace rs
 		{
 			return MatchesBeacon(radius) ? IM_COL32(70, 230, 90, alpha) : IM_COL32(255, 220, 60, alpha);
 		}
+		// Once per frame, from DrawUI: re-resolves the rings when the beacon radius or a configured ring changes (and logs them).
 		void RefreshRingState()
 		{
 			const BeaconRadius current = GetBeaconRadius();
 			static bool logged = false;
-			static Settings previous;
-			const Settings settings = CurrentSettings();
-			if (!logged || current.live != g_beaconRadius.live || current.metres != g_beaconRadius.metres
-				|| settings.miniInner != previous.miniInner || settings.miniOuter != previous.miniOuter
-				|| settings.overlayInner != previous.overlayInner || settings.overlayOuter != previous.overlayOuter) {
-				g_beaconRadius = current;
-				SetPanelRings(ResolveRings(g_miniInner, g_miniOuter));
-				auto logRing = [&](const char* name, float configured) {
-					const float radius = RingRadius(configured);
-					const char* source = configured == 0 ? "disabled" : configured != -1.f ? "configured"
-						: current.live ? "live-beacon-base-record" : "fallback-read-unavailable";
-					Log("rings: %s configured=%g resolved=%gm source=%s color=%s", name, configured, radius, source,
-						MatchesBeacon(radius) ? "green" : "yellow");
-				};
-				logRing("miniMapInnerRing", settings.miniInner);
-				logRing("miniMapOuterRing", settings.miniOuter);
-				logRing("overlayInnerRing", settings.overlayInner);
-				logRing("overlayOuterRing", settings.overlayOuter);
-				previous = settings; logged = true;
+			static float previous[4];
+			const float configured[4] = { g_miniInner, g_miniOuter, g_overlayInner, g_overlayOuter };
+			if (logged && current.live == g_beaconRadius.live && current.metres == g_beaconRadius.metres
+				&& std::equal(configured, configured + 4, previous)) return;
+			g_beaconRadius = current;
+			SetPanelRings(ResolveRings(g_miniInner, g_miniOuter));
+			static const char* const names[4] = { "miniMapInnerRing", "miniMapOuterRing", "overlayInnerRing", "overlayOuterRing" };
+			for (int i = 0; i < 4; ++i) {
+				const float radius = RingRadius(configured[i]);
+				const char* source = configured[i] == 0 ? "disabled" : configured[i] != -1.f ? "configured"
+					: current.live ? "live-beacon-base-record" : "fallback-read-unavailable";
+				Log("rings: %s configured=%g resolved=%gm source=%s color=%s", names[i], configured[i], radius, source,
+					MatchesBeacon(radius) ? "green" : "yellow");
 			}
-		}
-
-		bool WriteSettings(const Settings& s)
-		{
-			std::ofstream f(SettingsPath(), std::ios::trunc);
-			if (!f) return false;
-			f << std::setprecision(std::numeric_limits<float>::max_digits10);
-			f << "panel=" << s.panel << "\nminiMap=" << s.mini << "\nsurfaceMap=" << s.surface << "\nminiMapZoom=" << s.zoom << "\n"
-				<< "miniMapInnerRing=" << s.miniInner << "\nminiMapOuterRing=" << s.miniOuter
-				<< "\noverlayInnerRing=" << s.overlayInner << "\noverlayOuterRing=" << s.overlayOuter << "\nVerboseLogs=" << s.verbose << "\nUseGameResourceColors=" << s.gameColors << "\nmapCoordinates=" << s.mapCoordinates << "\nbiomeOverlay=" << s.biome << "\ncoordinateFormat=" << (s.coordinateDMS ? "dms" : "radians") << "\n";
-			f.close();
-			return static_cast<bool>(f);
-		}
-
-		void LoadSettings()
-		{
-			std::error_code settingsError;
-			const bool missing = !std::filesystem::exists(SettingsPath(), settingsError) && !settingsError;
-			SetUseGameResourceColors(true);
-			SetBiomeOverlay(false);
-			SetVerboseLogs(false); // Missing/invalid VerboseLogs always defaults to off.
-			std::ifstream f(SettingsPath());
-			std::string line;
-			while (f && std::getline(f, line)) {
-				const size_t eq = line.find('=');
-				if (eq == std::string::npos) continue;
-				const std::string key = line.substr(0, eq), val = line.substr(eq + 1);
-				const bool on = val.rfind("1", 0) == 0;
-				if (key == "panel") g_panelOn = on;
-				else if (key == "miniMap") g_miniVisible = on;
-				else if (key == "surfaceMap") g_smEnabled = on;
-				else if (key == "coordinateFormat") { if (val == "radians") g_coordinateDMS = false; else if (val == "dms") g_coordinateDMS = true; }
-				else if (key == "mapCoordinates") { float v; if (ParseSettingNumber(val, v) && (v == 0.f || v == 1.f)) g_mapCoordinates = v == 1.f; }
-				else if (key == "biomeOverlay") { float v; if (ParseSettingNumber(val, v) && (v == 0.f || v == 1.f)) SetBiomeOverlay(v == 1.f); }
-				else if (key == "UseGameResourceColors") { float v; if (ParseSettingNumber(val, v) && (v == 0.f || v == 1.f)) SetUseGameResourceColors(v == 1.f); }
-				else if (key == "VerboseLogs") { float v; if (ParseSettingNumber(val, v) && (v == 0.f || v == 1.f)) SetVerboseLogs(v == 1.f); }
-				else if (key == "miniMapZoom") { float z; if (ParseSettingNumber(val, z) && (z == -1.f || (z >= 60.f && z <= 600.f))) g_zoomMini = z; }
-				else {
-					float* radius = key == "miniMapInnerRing" ? &g_miniInner : key == "miniMapOuterRing" ? &g_miniOuter
-						: key == "overlayInnerRing" ? &g_overlayInner : key == "overlayOuterRing" ? &g_overlayOuter : nullptr;
-					float r;
-					if (radius && ParseSettingNumber(val, r) && (r == -1.f || (r >= 0.f && r <= 1e7f))) *radius = r;
-				}
-			}
-			SetCoordinateDisplayEnabled(g_mapCoordinates);
-			g_savedSettings = CurrentSettings();
-			if (missing && !WriteSettings(g_savedSettings)) Log("settings: could not create defaults");
-			Log("logging: VerboseLogs=%d", VerboseLogsEnabled());
+			std::copy(configured, configured + 4, previous);
+			logged = true;
 		}
 
 		void FormatGeoAngle(char* out, size_t size, double radians, bool latitude)
@@ -512,34 +156,31 @@ namespace rs
 			snprintf(out, size, "%lldd %02lld' %05.2f\" %c", degrees, minutes, seconds, hemisphere);
 		}
 
-		void SaveSettingsIfChanged()
-		{
-			const Settings s = CurrentSettings();
-			if (s.panel == g_savedSettings.panel && s.mini == g_savedSettings.mini && s.surface == g_savedSettings.surface
-			&& std::fabs(s.zoom - g_savedSettings.zoom) < 0.01f
-			&& s.miniInner == g_savedSettings.miniInner && s.miniOuter == g_savedSettings.miniOuter
-			&& s.overlayInner == g_savedSettings.overlayInner && s.overlayOuter == g_savedSettings.overlayOuter && s.verbose == g_savedSettings.verbose && s.gameColors == g_savedSettings.gameColors && s.mapCoordinates == g_savedSettings.mapCoordinates && s.coordinateDMS == g_savedSettings.coordinateDMS && s.biome == g_savedSettings.biome) return;
-			static bool writeFailed = false;
-			static DWORD lastFailure = 0;
-			const DWORD now = GetTickCount();
-			if (writeFailed && now - lastFailure < 5000) return;
-			if (WriteSettings(s)) { g_savedSettings = s; writeFailed = false; }
-			else { writeFailed = true; lastFailure = now; } // Keep dirty state; retry at most once per five seconds.
-		}
-
+		// The ImGui descriptor heap: a small allocator over its fixed slots (ImGui needs about one; it frees on shutdown).
+		constexpr UINT kSrvDescriptors = 64;
+		bool g_srvUsed[kSrvDescriptors] = {};
 		void SrvAlloc(ImGui_ImplDX12_InitInfo* info, D3D12_CPU_DESCRIPTOR_HANDLE* cpu, D3D12_GPU_DESCRIPTOR_HANDLE* gpu)
 		{
-			static UINT next = 0;
+			UINT slot = 0;
+			while (slot < kSrvDescriptors && g_srvUsed[slot]) ++slot;
+			if (slot == kSrvDescriptors) { slot = kSrvDescriptors - 1; Log("overlay: ImGui descriptor heap exhausted, sharing the last slot"); }
+			g_srvUsed[slot] = true;
 			const UINT inc = g_dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 			auto c = info->SrvDescriptorHeap->GetCPUDescriptorHandleForHeapStart();
 			auto g = info->SrvDescriptorHeap->GetGPUDescriptorHandleForHeapStart();
-			c.ptr += SIZE_T(next) * inc;
-			g.ptr += UINT64(next) * inc;
-			++next;
+			c.ptr += SIZE_T(slot) * inc;
+			g.ptr += UINT64(slot) * inc;
 			*cpu = c;
 			*gpu = g;
 		}
-		void SrvFree(ImGui_ImplDX12_InitInfo*, D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_GPU_DESCRIPTOR_HANDLE) {}
+		void SrvFree(ImGui_ImplDX12_InitInfo* info, D3D12_CPU_DESCRIPTOR_HANDLE cpu, D3D12_GPU_DESCRIPTOR_HANDLE)
+		{
+			const UINT inc = g_dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+			const auto start = info->SrvDescriptorHeap->GetCPUDescriptorHandleForHeapStart();
+			if (!inc || cpu.ptr < start.ptr) return;
+			const SIZE_T slot = (cpu.ptr - start.ptr) / inc;
+			if (slot < kSrvDescriptors) g_srvUsed[slot] = false;
+		}
 
 		void ReleaseFrames()
 		{
@@ -559,6 +200,7 @@ namespace rs
 			if (g_fenceEvent) { CloseHandle(g_fenceEvent); g_fenceEvent = nullptr; }
 			if (g_rtvHeap) { g_rtvHeap->Release(); g_rtvHeap = nullptr; }
 			if (g_srvHeap) { g_srvHeap->Release(); g_srvHeap = nullptr; }
+			g_sc3.Reset(); g_scOwner = nullptr;
 			if (g_dev) { g_dev->Release(); g_dev = nullptr; }
 		}
 
@@ -609,7 +251,7 @@ namespace rs
 			const UINT n = desc.BufferCount;
 			D3D12_DESCRIPTOR_HEAP_DESC sd{};
 			sd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-			sd.NumDescriptors = 64;
+			sd.NumDescriptors = kSrvDescriptors;
 			sd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
 			D3D12_DESCRIPTOR_HEAP_DESC rd{};
 			rd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
@@ -638,6 +280,7 @@ namespace rs
 			ImGui::StyleColorsDark();
 			ImGui_ImplWin32_Init(g_hwnd);
 
+			std::fill(std::begin(g_srvUsed), std::end(g_srvUsed), false);   // a fresh heap on every (re)init
 			ImGui_ImplDX12_InitInfo ii;
 			ii.Device = g_dev;
 			ii.CommandQueue = g_queue;
@@ -689,16 +332,6 @@ namespace rs
 
 		void EnsureInputThread() { if (!g_inputThreadStarted.exchange(true)) g_inputThread = new std::thread(InputThread); }
 
-		// on-screen hints show the keys the user has set; an action without a key is left out
-		std::string PanelHint()
-		{
-			const Keys& k = GetKeys();
-			std::string s;
-			if (k.panel > 0) s += KeyName(k.panel) + " this panel";
-			if (k.miniMap > 0) s += std::string(s.empty() ? "" : "   ") + KeyName(k.miniMap) + " mini map";
-			return s;
-		}
-
 		void DrawMiniMap();
 
 		void DrawSurfaceMapOverlay(const SMCamera& cam);
@@ -727,18 +360,29 @@ namespace rs
 			if (!addr::ReadPtr(s_ui + 0x430, cnt) || !addr::ReadPtr(s_ui + 0x438, data)) return;   // menuArray: element count, then the element pointer
 			const unsigned n = static_cast<unsigned>(cnt & 0xFFFFFFFFu);
 			if (n > 32 || !data) return;
+			// Signature of the open menus: the entry pointers and their vtables. While it is unchanged the class names (an RTTI walk and
+			// string compares per menu) and everything derived from them are unchanged too.
+			std::uintptr_t menus[32]{}, signature = 0xcbf29ce484222325ull ^ n;
+			for (unsigned i = 0; i < n; ++i) {
+				std::uintptr_t m = 0, vt = 0;
+				if (addr::ReadPtr(data + 8ull * i, m) && m) { addr::ReadPtr(m, vt); menus[i] = m; }
+				signature = (signature ^ m ^ (vt << 1)) * 0x100000001b3ull;
+			}
+			static std::uintptr_t s_signature = 0; static bool s_haveSignature = false;
+			if (s_haveSignature && signature == s_signature) return;
 			bool game = false, map = false, scanner = false;
 			std::uintptr_t scannerMenu = 0;
 			std::string blockers;   // the menus that count as a prompt over the map (logged when they change, for bug reports)
 			for (unsigned i = 0; i < n; ++i) {
-				std::uintptr_t m = 0; char nm[96];
-				if (!addr::ReadPtr(data + 8ull * i, m) || !m) continue;
+				const std::uintptr_t m = menus[i]; char nm[96];
+				if (!m) continue;
 				addr::RttiNameOf(m, nm, sizeof(nm));
 				if (std::strcmp(nm, ".?AVMonocleMenu@@") == 0) { scanner = true; scannerMenu = m; }
 				if (NameIn(nm, { ".?AVHUDMenu@@", ".?AVHUDMessagesMenu@@", ".?AVMonocleMenu@@" })) continue;
 				game = true;
 				if (!NameIn(nm, { ".?AVStarMapMenu@StarMap@@", ".?AVCursorMenu@@" })) { map = true; blockers += nm; blockers += ' '; }
 			}
+			s_signature = signature; s_haveSignature = true;
 			static bool scannerSeen = false, lastScanner = false;
 			if (!scannerSeen || scanner != lastScanner) {
 				ObserveHandscanner(scanner);
@@ -863,6 +507,9 @@ namespace rs
 			static std::vector<ImDrawVert> vertices;
 			static std::vector<ImDrawIdx> indices;
 			static ImDrawListFlags flags{};
+			// While the map turns or pans the mesh changes every frame: copying it then is wasted work. Capture it only once the view has held still.
+			static int stableFrames = 0;
+			stableFrames = changed ? 0 : std::min(stableFrames + 1, 1000);
 			if (changed || flags != dl->Flags) {
 				vertices.clear(); indices.clear(); flags = dl->Flags;
 			}
@@ -878,7 +525,7 @@ namespace rs
 				for (const auto& q : projected) dl->AddQuadFilled(q.p[0], q.p[1], q.p[2], q.p[3], q.col);
 				const unsigned count = dl->VtxBuffer.Size - v0;
 				// A split command has multiple index bases. Leave that case to ImGui.
-				if (count && count < 65536 && dl->_VtxCurrentIdx == base + count && vertices.empty()) {
+				if (stableFrames >= 3 && count && count < 65536 && dl->_VtxCurrentIdx == base + count && vertices.empty()) {
 					vertices.assign(dl->VtxBuffer.Data + v0, dl->VtxBuffer.Data + dl->VtxBuffer.Size);
 					indices.reserve(dl->IdxBuffer.Size - i0);
 					for (int i = i0; i < dl->IdxBuffer.Size; ++i)
@@ -1094,10 +741,15 @@ namespace rs
 			const float z0 = cam.dist * 0.2f, z1 = cam.dist * 3.f, step = std::clamp(cam.dist * 0.004f, 2.f, 20.f);
 			float prevZ = z0, x, y, z, th;
 			bool prevAbove = false, havePrev = false;
-			for (float zv = z0; zv <= z1; zv += step) {
+			const float maxStep = step * 8.f;
+			float advance = step;
+			for (float zv = z0; zv <= z1; zv += advance) {
+				advance = step;
 				pointAt(zv, x, y, z);
 				if (!TerrainHeightKnown(x, y, &th)) { havePrev = false; continue; }
 				const bool above = z > th;
+				// Far above the terrain the ray cannot reach it for a while: walk coarsely there (the bisection below still finds the crossing).
+				if (above && z - th > step * 4.f) advance = std::clamp((z - th) * 0.25f, step, maxStep);
 				if (havePrev && prevAbove && !above) {            // crossed the surface between prevZ and zv: refine
 					float lo = prevZ, hi = zv;
 					for (int i = 0; i < 14; ++i) {
@@ -1114,392 +766,462 @@ namespace rs
 			return false;
 		}
 
-		void DrawSurfaceMapOverlay(const SMCamera& cam)
+		// ---- Surface Map overlay, one frame:
+		//   PlanSurfaceFrame        what moved or changed since the quads were built
+		//   BuildSurfaceQuads       (only when something changed) squares -> projected quads
+		//   SubmitSurfaceQuads      terrain batch (pre-UI or at Present) or the ImGui fallback
+		//   ResolveBuildPoint       where the "build here" point is (cursor on the terrain, else the map centre)
+		//   DrawBuildRings          rings and cross-hair around that point
+		//   DrawNearestLegend / DrawBuildPanel / DrawScaleBar   the text panels
+		// The squares only change when the camera moves, the map data changes, or the terrain heights / depth capture are refreshed. While none of
+		// that happens the finished quads are drawn again as they are; that is what keeps a still Surface Map cheap.
+
+		// Everything the finished quads were built from.
+		struct SurfaceKey
 		{
-			if (!cam.hasProj) return;
-			ImGuiIO& io = ImGui::GetIO();
-			const float W = io.DisplaySize.x, H = io.DisplaySize.y;
-			if (!(W >= 1 && H >= 1)) return;
-			Proj pr;
-			std::memcpy(pr.M, cam.proj, sizeof(pr.M));
-			pr.sw = W; pr.sh = H;
+			bool valid = false, bounded = false, coarse = false, hadDepth = false;
+			int generation = -1;
+			float tx = 0, ty = 0, tz = 0, dist = 0, W = 0, H = 0, proj[16] = {}, bounds[4] = {};
+			long long rev = 0;
+			unsigned gridRevision = 0;
+			std::weak_ptr<const DepthView> depth;
+			DWORD built = 0;
+		};
 
-			DepthTick(g_dev, g_queue, cam, W, H);
-			float pp[3]{};
-			const bool playerOK = GetPlayerPos(pp);
-			static int lastPlayerOK = -1;
-			if (lastPlayerOK != static_cast<int>(playerOK)) { RS_VERBOSE_LOG("surface visibility: playerAvailable=%d", playerOK); lastPlayerOK = playerOK; }
-			if (!playerOK) return;
-			const float focal = W * 0.5f * std::sqrt(cam.proj[0] * cam.proj[0] + cam.proj[1] * cam.proj[1] + cam.proj[2] * cam.proj[2]);   // pixel focal length (the row's length: its sign and direction follow the map's rotation)
-			const float half = std::min(6000.f, cam.dist * 1.15f);      // world area to request: about one camera distance around the target
-			const float ppm = focal / cam.dist;                         // pixels per metre at the target
-			float bnd[4]{};
-			const bool haveBounds = GetSurfaceMapBounds(bnd);           // only draw inside the terrain the game has loaded
-			// The squares only change when the camera moves, the map data changes, or the terrain heights / depth capture are refreshed. While none of that
-			// happens the finished quads are drawn again as they are; that is what keeps a still Surface Map cheap.
-			static std::vector<SmQuad> s_quads;
-			static bool visibleValid = false;
-			static struct {
-				bool valid = false, bounded = false, coarse = false, hadDepth = false;
-				int generation = -1;
-				float tx = 0, ty = 0, tz = 0, dist = 0, W = 0, H = 0, proj[16] = {}, bounds[4] = {};
-				long long rev = 0;
-				unsigned gridRevision = 0;
-				std::weak_ptr<const DepthView> depth;
-				DWORD built = 0;
-			} s_key;
+		struct SurfaceFrame
+		{
+			const SMCamera* cam = nullptr;
+			Proj pr{};
+			float W = 0, H = 0;
+			float half = 0;            // world area to request: about one camera distance around the target
+			float ppm = 0;             // pixels per metre at the target
+			float requestedHalf = 0;
+			float player[3]{};
+			float bounds[4]{};
+			bool haveBounds = false;   // only draw inside the terrain the game has loaded
+			std::shared_ptr<const DepthView> depth;   // the newest depth capture: squares under the ground or behind a ridge are not drawn
+			int generation = 0;
+			long long rev = 0;
+			unsigned gridRevision = 0;
+			DWORD tickNow = 0;
+			bool camSame = false, refreshCells = false, depthChanged = false, heightsChanged = false, rebuild = false;
+			const float* Bounds() const { return haveBounds ? bounds : nullptr; }
+		};
 
-			const std::shared_ptr<const DepthView> depth = DepthViewLatest(cam);   // the newest depth capture: squares under the ground or behind a ridge are not drawn
-			const int mapGeneration = MapGeneration();
-			const long long rev = MapRevision();
-			const DWORD tickNow = GetTickCount();
-			// Level of detail follows the zoom, with some hysteresis so it does not flicker at the boundary: coarse (32 m) squares once the scale bar reaches 250 m,
-			// fine (8 m) squares when zoomed in closer. The two are never mixed in one view.
-			static bool s_coarseView = false;
-			if (s_coarseView ? ppm > 1.25f : ppm < 1.05f) s_coarseView = !s_coarseView;
-			MapSetCoarseOnly(s_coarseView);
-			const bool camSame = s_key.valid && s_key.generation == mapGeneration && s_key.tx == cam.tx && s_key.ty == cam.ty && s_key.tz == cam.tz && s_key.dist == cam.dist && s_key.W == W && s_key.H == H
-				&& std::memcmp(s_key.proj, cam.proj, sizeof(s_key.proj)) == 0;
-			// a new depth capture only matters while something moves; for a still map it is applied at most once a second (late-loading terrain)
-			const unsigned gridRevision = TerrainRevision();
-			const bool differentDepth = depth.owner_before(s_key.depth) || s_key.depth.owner_before(depth);
-			const bool depthChanged = differentDepth && (!depth || !s_key.hadDepth || tickNow - s_key.built > 1000);
-			static MapView mv;
-			const float requestedHalf = std::ceil(half / 128.f) * 128.f + 128.f;
-			auto stride = [](float scale, float size) { return std::max(1.f, std::ceil(2.2f / (scale * size))); };
-			const float cachedScale = mv.half ? mv.pixels / (2.f * mv.half) : ppm;
-			const bool refreshCells = !s_key.valid || s_key.generation != mapGeneration || rev != s_key.rev || s_key.coarse != s_coarseView
-				|| std::max(std::fabs(cam.tx - mv.centerX), std::fabs(cam.ty - mv.centerY)) + half > mv.half
-				|| mv.half > requestedHalf + 256.f || stride(ppm, 32.f) != stride(cachedScale, 32.f)
-				|| (!s_coarseView && stride(ppm, 8.f) != stride(cachedScale, 8.f))
-				|| haveBounds != s_key.bounded || (haveBounds && std::memcmp(bnd, s_key.bounds, sizeof(bnd)) != 0);
-			const bool heightsChanged = !(gridRevision & 1u) && gridRevision != s_key.gridRevision
-				&& (!s_key.gridRevision || tickNow - s_key.built >= 1000);
-			const bool rebuild = !camSame || refreshCells || depthChanged || heightsChanged;
-			// Aggregate causes: these can overlap in a frame. Never log each redraw.
-			static DWORD reportAt = 0;
-			static unsigned frames = 0, builds = 0, cameras = 0, revisions = 0, depths = 0, sizes = 0;
-			static unsigned cellRefreshes = 0, targetChanges = 0, distanceChanges = 0, matrixChanges = 0, initial = 0, completedBuilds = 0;
-			static float maxTargetDelta = 0, maxDistanceDelta = 0, maxMatrixDelta = 0;
-			static int maxMatrixIndex = -1;
-			if (VerboseLogsEnabled()) {
-			if (rebuild) {
-				initial += !s_key.valid;
-				targetChanges += s_key.tx != cam.tx || s_key.ty != cam.ty;
-				distanceChanges += s_key.dist != cam.dist;
-				matrixChanges += std::memcmp(s_key.proj, cam.proj, sizeof(s_key.proj)) != 0;
-				if (s_key.valid) {
-					maxTargetDelta = std::max(maxTargetDelta, std::hypot(cam.tx - s_key.tx, cam.ty - s_key.ty));
-					maxDistanceDelta = std::max(maxDistanceDelta, std::fabs(cam.dist - s_key.dist));
-					for (int i = 0; i < 16; ++i) { const float delta = std::fabs(cam.proj[i] - s_key.proj[i]); if (delta > maxMatrixDelta) { maxMatrixDelta = delta; maxMatrixIndex = i; } }
+		// Verbose-only accounting of why the squares were rebuilt. Aggregated: never one log line per redraw.
+		struct RedrawStats
+		{
+			DWORD reportAt = 0;
+			unsigned frames = 0, builds = 0, cameras = 0, revisions = 0, depths = 0, sizes = 0;
+			unsigned cellRefreshes = 0, targetChanges = 0, distanceChanges = 0, matrixChanges = 0, initial = 0, completedBuilds = 0;
+			float maxTargetDelta = 0, maxDistanceDelta = 0, maxMatrixDelta = 0;
+			int maxMatrixIndex = -1;
+
+			void Observe(const SurfaceFrame& f, const SurfaceKey& key, size_t quads)
+			{
+				const SMCamera& cam = *f.cam;
+				if (f.rebuild) {
+					initial += !key.valid;
+					targetChanges += key.tx != cam.tx || key.ty != cam.ty;
+					distanceChanges += key.dist != cam.dist;
+					matrixChanges += std::memcmp(key.proj, cam.proj, sizeof(key.proj)) != 0;
+					if (key.valid) {
+						maxTargetDelta = std::max(maxTargetDelta, std::hypot(cam.tx - key.tx, cam.ty - key.ty));
+						maxDistanceDelta = std::max(maxDistanceDelta, std::fabs(cam.dist - key.dist));
+						for (int i = 0; i < 16; ++i) { const float delta = std::fabs(cam.proj[i] - key.proj[i]); if (delta > maxMatrixDelta) { maxMatrixDelta = delta; maxMatrixIndex = i; } }
+					}
 				}
+				++frames;
+				cellRefreshes += f.refreshCells;
+				if (f.rebuild) { ++builds; cameras += !f.camSame; revisions += f.rev != key.rev; depths += f.depthChanged || f.heightsChanged; sizes += f.W != key.W || f.H != key.H; }
+				if (!reportAt) reportAt = f.tickNow;
+				if (f.tickNow - reportAt >= 5000) Report(f, quads);
 			}
-			++frames;
-			cellRefreshes += refreshCells;
-			if (rebuild) { ++builds; cameras += !camSame; revisions += rev != s_key.rev; depths += depthChanged || heightsChanged; sizes += W != s_key.W || H != s_key.H; }
-			if (!reportAt) reportAt = tickNow;
-			if (tickNow - reportAt >= 5000) {
-				RS_VERBOSE_LOG("surface redraw summary: interval=%lums frames=%u rebuilds=%u cameraOrProjection=%u resourceRevision=%u depthUpdate=%u outputSize=%u actual=%.0fx%.0f rev=%lld quads=%zu cellRefreshes=%u", tickNow - reportAt, frames, builds, cameras, revisions, depths, sizes, W, H, rev, s_quads.size(), cellRefreshes);
+
+			void Report(const SurfaceFrame& f, size_t quads)
+			{
+				const SMCamera& cam = *f.cam;
+				RS_VERBOSE_LOG("surface redraw summary: interval=%lums frames=%u rebuilds=%u cameraOrProjection=%u resourceRevision=%u depthUpdate=%u outputSize=%u actual=%.0fx%.0f rev=%lld quads=%zu cellRefreshes=%u", f.tickNow - reportAt, frames, builds, cameras, revisions, depths, sizes, f.W, f.H, f.rev, quads, cellRefreshes);
 				RS_VERBOSE_LOG("surface rebuild detail: completed=%u initial=%u targetXY=%u distance=%u projection=%u maxDeltaTarget=%.9g maxDeltaDistance=%.9g maxDeltaMatrix=%.9g matrixIndex=%d target=(%.3f,%.3f,%.3f) camera=(%.3f,%.3f,%.3f) distance=%.3f; counts overlap; requests can exceed completed builds", completedBuilds, initial, targetChanges, distanceChanges, matrixChanges, maxTargetDelta, maxDistanceDelta, maxMatrixDelta, maxMatrixIndex, cam.tx, cam.ty, cam.tz, cam.px, cam.py, cam.pz, cam.dist);
-				reportAt = tickNow; frames = builds = cameras = revisions = depths = sizes = 0;
-				cellRefreshes = completedBuilds = initial = targetChanges = distanceChanges = matrixChanges = 0;
-				maxTargetDelta = maxDistanceDelta = maxMatrixDelta = 0; maxMatrixIndex = -1;
+				const DWORD now = f.tickNow;
+				*this = RedrawStats{};
+				reportAt = now;
 			}
+		};
 
-			} // optional redraw accounting
+		std::vector<SmQuad> g_surfQuads;     // all squares, projected
+		std::vector<SmQuad> g_surfVisible;   // the same without the planet card and a prompt's box (Present path)
+		bool g_surfVisibleValid = false;
+		SurfaceKey g_surfKey;
+		MapView g_surfView;
+		bool g_surfCoarse = false;
+		RedrawStats g_redraw;
 
-			GetMapView(mv, requestedHalf, cam.tx - pp[0], cam.ty - pp[1], ppm * 2.f * requestedHalf, haveBounds ? bnd : nullptr, refreshCells, s_coarseView);
-			if (mapGeneration != MapGeneration()) { s_key.valid = false; return; }
-			if (!mv.valid) {
-				s_key.valid = false;
-				mv.legend.clear();
-				mv.playerBiome.clear();
-			}
-			MapSetInterest(true, cam.tx, cam.ty, std::min(cam.dist, 5000.f));
-			static int lastValid = -1;
-			if (lastValid != static_cast<int>(mv.valid)) { RS_VERBOSE_LOG("surface visibility: resourceMapValid=%d scanning=%d; rings independent of resource scan", mv.valid, mv.scanning); lastValid = mv.valid; }
+		// Level of detail follows the zoom, with some hysteresis so it does not flicker at the boundary: coarse (32 m) squares once the scale bar reaches 250 m,
+		// fine (8 m) squares when zoomed in closer. The two are never mixed in one view.
+		SurfaceFrame PlanSurfaceFrame(const SMCamera& cam, float W, float H, const float* player)
+		{
+			SurfaceFrame f;
+			f.cam = &cam;
+			std::memcpy(f.pr.M, cam.proj, sizeof(f.pr.M));
+			f.pr.sw = W; f.pr.sh = H;
+			f.W = W; f.H = H;
+			std::memcpy(f.player, player, sizeof(f.player));
+			const float focal = W * 0.5f * std::sqrt(cam.proj[0] * cam.proj[0] + cam.proj[1] * cam.proj[1] + cam.proj[2] * cam.proj[2]);   // pixel focal length (the row's length: its sign and direction follow the map's rotation)
+			f.half = std::min(6000.f, cam.dist * 1.15f);
+			f.ppm = focal / cam.dist;
+			f.haveBounds = GetSurfaceMapBounds(f.bounds);
+			f.depth = DepthViewLatest(cam);
+			f.generation = MapGeneration();
+			f.rev = MapRevision();
+			f.tickNow = GetTickCount();
+			if (g_surfCoarse ? f.ppm > 1.25f : f.ppm < 1.05f) g_surfCoarse = !g_surfCoarse;
+			MapSetCoarseOnly(g_surfCoarse);
 
-			ImDrawList* dl = ImGui::GetBackgroundDrawList();
-			if (mv.valid) { // Only resource quads depend on scan availability.
-			if (rebuild) {
-				if (refreshCells) {
-					// Draw cached biome coverage underneath the resource quads; same terrain/visibility path.
-					mv.cells.insert(mv.cells.begin(), mv.biomeCells.begin(), mv.biomeCells.end());
+			const SurfaceKey& key = g_surfKey;
+			f.camSame = key.valid && key.generation == f.generation && key.tx == cam.tx && key.ty == cam.ty && key.tz == cam.tz && key.dist == cam.dist && key.W == W && key.H == H
+				&& std::memcmp(key.proj, cam.proj, sizeof(key.proj)) == 0;
+			// a new depth capture only matters while something moves; for a still map it is applied at most once a second (late-loading terrain)
+			f.gridRevision = TerrainRevision();
+			const bool differentDepth = f.depth.owner_before(key.depth) || key.depth.owner_before(f.depth);
+			f.depthChanged = differentDepth && (!f.depth || !key.hadDepth || f.tickNow - key.built > 1000);
+			const MapView& mv = g_surfView;
+			f.requestedHalf = std::ceil(f.half / 128.f) * 128.f + 128.f;
+			auto stride = [](float scale, float size) { return std::max(1.f, std::ceil(2.2f / (scale * size))); };
+			const float cachedScale = mv.half ? mv.pixels / (2.f * mv.half) : f.ppm;
+			f.refreshCells = !key.valid || key.generation != f.generation || f.rev != key.rev || key.coarse != g_surfCoarse
+				|| std::max(std::fabs(cam.tx - mv.centerX), std::fabs(cam.ty - mv.centerY)) + f.half > mv.half
+				|| mv.half > f.requestedHalf + 256.f || stride(f.ppm, 32.f) != stride(cachedScale, 32.f)
+				|| (!g_surfCoarse && stride(f.ppm, 8.f) != stride(cachedScale, 8.f))
+				|| f.haveBounds != key.bounded || (f.haveBounds && std::memcmp(f.bounds, key.bounds, sizeof(f.bounds)) != 0);
+			f.heightsChanged = !(f.gridRevision & 1u) && f.gridRevision != key.gridRevision
+				&& (!key.gridRevision || f.tickNow - key.built >= 1000);
+			f.rebuild = !f.camSame || f.refreshCells || f.depthChanged || f.heightsChanged;
+			return f;
+		}
+
+		constexpr ImU32 QuadColor(unsigned c) { return (c & 0x00FFFFFF) | ((c >> 24) == 0x40 ? 0x40000000 : 0xAA000000); }
+
+		// The quad over the world rectangle x0..x1, y0..y1; the west edge sits at height zA, the east edge at zB.
+		bool ProjectQuad(const Proj& pr, float x0, float y0, float x1, float y1, float zA, float zB, unsigned color, SmQuad& q)
+		{
+			if (!pr.Project(x0, y0, zA, q.p[0]) || !pr.Project(x1, y0, zB, q.p[1]) || !pr.Project(x1, y1, zB, q.p[2]) || !pr.Project(x0, y1, zA, q.p[3])) return false;
+			q.col = QuadColor(color);
+			return true;
+		}
+
+		bool FarOffScreen(const ImVec2& p, float W, float H) { return p.x < -60.f || p.x > W + 60.f || p.y < -60.f || p.y > H + 60.f; }
+
+		// Rebuilds g_surfQuads from the cached cells (biome coverage first, underneath the resource squares; same terrain/visibility path).
+		void BuildSurfaceQuads(const SurfaceFrame& f, MapView& mv)
+		{
+			const SMCamera& cam = *f.cam;
+			const Proj& pr = f.pr;
+			const float W = f.W, H = f.H;
+			const DepthView* depth = f.depth.get();
+			for (auto& swatch : mv.swatches) swatch.visible = false;
+			g_surfQuads.clear();
+			struct Run { bool on = false; float x0 = 0, y = 0, s = 0, z0 = 0, z1 = 0; int n = 0; unsigned color = 0; } run;
+			// the terrain height for a square: from the stored height grid, or - where that has nothing yet - straight from the newest depth capture
+			// Index heights by the retained cell list. Panning or rotating changes projection,
+			// while a new list or changed terrain invalidates the corresponding samples.
+			struct Heights { float z[4]{}; unsigned sampled = 0; };
+			static std::vector<Heights> heights;
+			const size_t biomeCount = mv.biomeCells.size(), total = biomeCount + mv.cells.size();
+			if (f.refreshCells || f.gridRevision != g_surfKey.gridRevision || (f.gridRevision & 1u) || heights.size() != total) heights.assign(total, Heights{});
+			auto groundZ = [&](Heights& cache, unsigned part, float x, float y, float* z) {
+				if (!(cache.sampled & (1u << part))) {
+					if (!TerrainHeightRobust(x, y, &cache.z[part])) cache.z[part] = NAN;
+					cache.sampled |= 1u << part;
 				}
-				for (auto& swatch : mv.swatches) swatch.visible = false;
-				s_quads.clear();
-				struct Run { bool on = false; float x0 = 0, y = 0, s = 0, z0 = 0, z1 = 0; int n = 0; unsigned color = 0; } run;
-				// the terrain height for a square: from the stored height grid, or - where that has nothing yet - straight from the newest depth capture
-				// Index heights by the retained cell list. Panning or rotating changes projection,
-				// while a new list or changed terrain invalidates the corresponding samples.
-				struct Heights { float z[4]{}; unsigned sampled = 0; };
-				static std::vector<Heights> heights;
-				if (refreshCells || gridRevision != s_key.gridRevision || (gridRevision & 1u)) heights.assign(mv.cells.size(), Heights{});
-				auto groundZ = [&](Heights& cache, unsigned part, float x, float y, float* z) {
-					if (!(cache.sampled & (1u << part))) {
-						if (!TerrainHeightRobust(x, y, &cache.z[part])) cache.z[part] = NAN;
-						cache.sampled |= 1u << part;
+				if (std::isfinite(cache.z[part])) { *z = cache.z[part]; return true; }
+				return depth && DepthSurfaceZ(*depth, x, y, cam.tz, 400.f, z);
+			};
+			auto flush = [&]() {
+				if (!run.on) return;
+				run.on = false;
+				const float wx0 = mv.centerX + run.x0, wy = mv.centerY + run.y, wx1 = wx0 + run.s * run.n;
+				// under the ground / behind a ridge: test the first and the last square of the run (both must be hidden)
+				if (depth && DepthHidden(*depth, wx0 + run.s * 0.5f, wy + run.s * 0.5f, run.z0) && DepthHidden(*depth, wx1 - run.s * 0.5f, wy + run.s * 0.5f, run.z1)) return;
+				ImVec2 mid;
+				if (!pr.Project(0.5f * (wx0 + wx1), wy + run.s * 0.5f, 0.5f * (run.z0 + run.z1), mid) || FarOffScreen(mid, W, H)) return;
+				SmQuad q;
+				if (ProjectQuad(pr, wx0, wy, wx1, wy + run.s, run.z0, run.z1, run.color, q)) g_surfQuads.push_back(q);
+			};
+			const float margin = 0.45f * std::max(W, H);
+			for (size_t index = 0; index < total; ++index) {
+				const MapCellOut& c = index < biomeCount ? mv.biomeCells[index] : mv.cells[index - biomeCount];
+				const float wx = mv.centerX + c.x, wy = mv.centerY + c.y, hs = c.size * 0.5f;
+				if (wx > cam.tx + f.half || wx + c.size < cam.tx - f.half || wy > cam.ty + f.half || wy + c.size < cam.ty - f.half) continue;
+				ImVec2 approx;
+				if (pr.Project(wx + hs, wy + hs, cam.tz, approx) &&
+					(approx.x < -margin || approx.x > W + margin || approx.y < -margin || approx.y > H + margin)) continue;
+				if (c.size >= 24.f) {   // big (coarse) squares are drawn as 2 x 2 pieces, each with its own height and its own visibility test, so they hug the terrain like the fine ones
+					flush();
+					const float s = c.size * 0.5f;
+					for (int py = 0; py < 2; ++py) for (int px = 0; px < 2; ++px) {
+						const float qx = wx + px * s, qy = wy + py * s, cx = qx + s * 0.5f, cy = qy + s * 0.5f;
+						float qz;
+						if (!groundZ(heights[index], py * 2 + px, cx, cy, &qz)) continue;
+						ImVec2 mid;
+						if (!pr.Project(cx, cy, qz, mid)) continue;
+						if (depth && DepthHidden(*depth, cx, cy, qz)) continue;
+						if (FarOffScreen(mid, W, H)) continue;
+						if (c.biomeId && mid.x >= 0 && mid.x < W && mid.y >= 0 && mid.y < H)
+							for (auto& b : mv.swatches) if (b.id == c.biomeId) { b.visible = true; break; }
+						SmQuad q;
+						if (ProjectQuad(pr, qx, qy, qx + s, qy + s, qz, qz, c.color, q)) g_surfQuads.push_back(q);
 					}
-					if (std::isfinite(cache.z[part])) { *z = cache.z[part]; return true; }
-					return depth && DepthSurfaceZ(*depth, x, y, cam.tz, 400.f, z);
-				};
-				auto flush = [&]() {
-					if (!run.on) return;
-					run.on = false;
-					const float wx0 = mv.centerX + run.x0, wy = mv.centerY + run.y, wx1 = wx0 + run.s * run.n;
-					// under the ground / behind a ridge: test the first and the last square of the run (both must be hidden)
-					if (depth && DepthHidden(*depth, wx0 + run.s * 0.5f, wy + run.s * 0.5f, run.z0) && DepthHidden(*depth, wx1 - run.s * 0.5f, wy + run.s * 0.5f, run.z1)) return;
-					const float zm = 0.5f * (run.z0 + run.z1);
-					ImVec2 mid;
-					if (!pr.Project(0.5f * (wx0 + wx1), wy + run.s * 0.5f, zm, mid)) return;
-					if (mid.x < -60.f || mid.x > W + 60.f || mid.y < -60.f || mid.y > H + 60.f) return;
-					SmQuad q;
-					if (!pr.Project(wx0, wy, run.z0, q.p[0]) || !pr.Project(wx1, wy, run.z1, q.p[1]) || !pr.Project(wx1, wy + run.s, run.z1, q.p[2]) || !pr.Project(wx0, wy + run.s, run.z0, q.p[3])) return;
-					q.col = (run.color & 0x00FFFFFF) | ((run.color >> 24) == 0x40 ? 0x40000000 : 0xAA000000);
-					s_quads.push_back(q);
-				};
-				const float margin = 0.45f * std::max(W, H);
-				for (size_t index = 0; index < mv.cells.size(); ++index) {
-					const auto& c = mv.cells[index];
-					const float wx = mv.centerX + c.x, wy = mv.centerY + c.y, hs = c.size * 0.5f;
-					if (wx > cam.tx + half || wx + c.size < cam.tx - half || wy > cam.ty + half || wy + c.size < cam.ty - half) continue;
-					ImVec2 approx;
-					if (pr.Project(wx + hs, wy + hs, cam.tz, approx) &&
-						(approx.x < -margin || approx.x > W + margin || approx.y < -margin || approx.y > H + margin)) continue;
-					if (c.size >= 24.f) {   // big (coarse) squares are drawn as 2 x 2 pieces, each with its own height and its own visibility test, so they hug the terrain like the fine ones
-						flush();
-						const float s = c.size * 0.5f;
-						for (int py = 0; py < 2; ++py) for (int px = 0; px < 2; ++px) {
-							const float qx = wx + px * s, qy = wy + py * s;
-							float qz;
-								if (!groundZ(heights[index], py * 2 + px, qx + s * 0.5f, qy + s * 0.5f, &qz)) continue;
-								ImVec2 mid;
-								if (!pr.Project(qx + s * 0.5f, qy + s * 0.5f, qz, mid)) continue;
-								if (depth && DepthHidden(*depth, qx + s * 0.5f, qy + s * 0.5f, qz)) continue;
-								if (mid.x < -60.f || mid.x > W + 60.f || mid.y < -60.f || mid.y > H + 60.f) continue;
-								if (c.biomeId && mid.x >= 0 && mid.x < W && mid.y >= 0 && mid.y < H)
-									for (auto& b : mv.swatches) if (b.id == c.biomeId) { b.visible = true; break; }
-								SmQuad q;
-								if (!pr.Project(qx, qy, qz, q.p[0]) || !pr.Project(qx + s, qy, qz, q.p[1]) || !pr.Project(qx + s, qy + s, qz, q.p[2]) || !pr.Project(qx, qy + s, qz, q.p[3])) continue;
-								q.col = (c.color & 0x00FFFFFF) | ((c.color >> 24) == 0x40 ? 0x40000000 : 0xAA000000);
-							s_quads.push_back(q);
-						}
-							continue;
-						}
-					const int maxRun = c.size * ppm < 7.f ? 8 : 1;   // squares narrower than 7 pixels are joined, wider ones are not
-					float z;
-					if (!groundZ(heights[index], 0, wx + hs, wy + hs, &z)) { flush(); continue; }   // no terrain seen here yet
-					if (run.on && run.s == c.size && run.y == c.y && run.color == c.color && run.n < maxRun && std::fabs(c.x - (run.x0 + run.s * run.n)) < 0.01f && std::fabs(z - run.z1) < 1.5f) {
-						++run.n; run.z1 = z;
-					} else {
-						flush();
-						run = { true, c.x, c.y, c.size, z, z, 1, c.color };
-					}
+					continue;
 				}
-				flush();
-				if (VerboseLogsEnabled()) ++completedBuilds;
-				visibleValid = false;
-				s_key.generation = mapGeneration;
-				s_key.gridRevision = gridRevision;
-				s_key.tz = cam.tz; s_key.coarse = s_coarseView; s_key.bounded = haveBounds;
-				std::memcpy(s_key.bounds, bnd, sizeof(bnd));
-				s_key.valid = true; s_key.tx = cam.tx; s_key.ty = cam.ty; s_key.dist = cam.dist; s_key.W = W; s_key.H = H; s_key.rev = rev; s_key.depth = depth; s_key.hadDepth = bool(depth); s_key.built = tickNow;
-				std::memcpy(s_key.proj, cam.proj, sizeof(s_key.proj));
+				const int maxRun = c.size * f.ppm < 7.f ? 8 : 1;   // squares narrower than 7 pixels are joined, wider ones are not
+				float z;
+				if (!groundZ(heights[index], 0, wx + hs, wy + hs, &z)) { flush(); continue; }   // no terrain seen here yet
+				if (run.on && run.s == c.size && run.y == c.y && run.color == c.color && run.n < maxRun && std::fabs(c.x - (run.x0 + run.s * run.n)) < 0.01f && std::fabs(z - run.z1) < 1.5f) {
+					++run.n; run.z1 = z;
+				} else {
+					flush();
+					run = { true, c.x, c.y, c.size, z, z, 1, c.color };
+				}
 			}
-				const auto frame = terrainFrame.fetch_add(1);
-				const bool recorded = terrainDrawn.load() == frame;
-				static unsigned missed = 0;
-				static bool lastPreUI = false;
-				static UINT lastW = 0, lastH = 0;
-				if (!terrainPublished.load() || lastW != outputWidth || lastH != outputHeight || recorded) missed = 0;
-				else if (lastPreUI && missed < 4) ++missed;
-				lastW = outputWidth; lastH = outputHeight;
-				const bool canBatch = g_fmt == DXGI_FORMAT_R8G8B8A8_UNORM && !terrainFailed.load()
-					&& !s_quads.empty() && mapGeneration == MapGeneration();
-				const bool preUI = canBatch && compatibleOutput && W == outputWidth && H == outputHeight
-					&& originalComposite && missed < 4;
-				const bool routeChanged = lastPreUI != preUI;
-				lastPreUI = preUI;
-				if (routeChanged) RS_VERBOSE_LOG("surface terrain route: preUI=%d output=%ux%u missed=%u", preUI, outputWidth, outputHeight, missed);
-				auto publish = [&](const std::vector<SmQuad>& quads, bool changed) {
-					if ((changed || routeChanged || !terrainPublished.load()) && !PublishTerrain(g_dev, quads, mapGeneration, preUI)) {
+			flush();
+			if (VerboseLogsEnabled()) ++g_redraw.completedBuilds;
+			g_surfVisibleValid = false;
+			SurfaceKey& key = g_surfKey;
+			key.generation = f.generation;
+			key.gridRevision = f.gridRevision;
+			key.tz = cam.tz; key.coarse = g_surfCoarse; key.bounded = f.haveBounds;
+			std::memcpy(key.bounds, f.bounds, sizeof(key.bounds));
+			key.valid = true; key.tx = cam.tx; key.ty = cam.ty; key.dist = cam.dist; key.W = W; key.H = H; key.rev = f.rev; key.depth = f.depth; key.hadDepth = bool(f.depth); key.built = f.tickNow;
+			std::memcpy(key.proj, cam.proj, sizeof(key.proj));
+		}
+
+		// The Present path keeps the card/prompt exclusions: a prompt over the map (fast travel...) is a centred box, and the planet card sits at the left.
+		void FilterVisibleQuads(float W, float H, bool blocked)
+		{
+			// The planet card is positioned within the centered UI canvas on ultrawide.
+			const float canvasWidth = std::min(W, H * (16.f / 9.f));
+			const float canvasLeft = (W - canvasWidth) * 0.5f;
+			const float cardLeft = canvasLeft + canvasWidth * 0.02f;
+			const float cardRight = canvasLeft + canvasWidth * 0.26f;
+			auto overlaps = [](const SmQuad& q, float left, float top, float right, float bottom) {
+				const auto [x0, x1] = std::minmax({q.p[0].x, q.p[1].x, q.p[2].x, q.p[3].x});
+				const auto [y0, y1] = std::minmax({q.p[0].y, q.p[1].y, q.p[2].y, q.p[3].y});
+				return x1 >= left && x0 <= right && y1 >= top && y0 <= bottom;
+			};
+			g_surfVisible.clear();
+			for (const SmQuad& q : g_surfQuads) {
+				if ((q.p[0].y + q.p[1].y + q.p[2].y + q.p[3].y) * 0.25f > H * 0.90f) continue;
+				if (overlaps(q, cardLeft, H * 0.04f, cardRight, H * 0.76f)) continue;
+				if (blocked && overlaps(q, W * 0.29f, H * 0.27f, W * 0.71f, H * 0.62f)) continue;
+				g_surfVisible.push_back(q);
+			}
+		}
+
+		// Chooses the route for the squares (batch recorded before the native UI, batch drawn at Present, or ImGui) and uploads / draws them.
+		void SubmitSurfaceQuads(const SurfaceFrame& f, ImDrawList* dl)
+		{
+			const float W = f.W, H = f.H;
+			const auto frame = terrainFrame.fetch_add(1);
+			const bool recorded = terrainDrawn.load() == frame;
+			static unsigned missed = 0;
+			static bool lastPreUI = false;
+			static UINT lastW = 0, lastH = 0;
+			if (!terrainPublished.load() || lastW != outputWidth || lastH != outputHeight || recorded) missed = 0;
+			else if (lastPreUI && missed < 4) ++missed;
+			lastW = outputWidth; lastH = outputHeight;
+			const bool canBatch = g_fmt == DXGI_FORMAT_R8G8B8A8_UNORM && !terrainFailed.load()
+				&& !g_surfQuads.empty() && f.generation == MapGeneration();
+			const bool preUI = canBatch && compatibleOutput && W == outputWidth && H == outputHeight
+				&& originalComposite && missed < 4;
+			const bool routeChanged = lastPreUI != preUI;
+			lastPreUI = preUI;
+			if (routeChanged) RS_VERBOSE_LOG("surface terrain route: preUI=%d output=%ux%u missed=%u", preUI, outputWidth, outputHeight, missed);
+			auto publish = [&](const std::vector<SmQuad>& quads, bool changed) {
+				// A rebuild that produced identical quads is not uploaded again.
+				if (changed && !routeChanged && TerrainUnchanged(quads, f.generation, preUI)) changed = false;
+				if (changed || routeChanged || !terrainPublished.load()) {
+					if (!PublishTerrain(g_dev, quads, f.generation, preUI)) {
 						if (!terrainFailed.exchange(true)) Log("surface map: terrain upload failed, using ImGui");
 						return false;
 					}
-					terrainWanted = terrainPublished.load();
-					return terrainWanted;
-				};
-				// On a first frame or isolated missed composite, wait for the next native pass.
-				// Painting at Present here would briefly cover the native POIs.
-				if (preUI) publish(s_quads, rebuild);
-				if (!preUI && !recorded) {
-					// A prompt over the map (fast travel...) is a centred box: leave that area free so the squares do not cover it.
-					static std::vector<SmQuad> s_visible;
-					static bool lastBlocked = false;
-					const bool blocked = g_menuBlocksMap.load();
-					const bool changed = !visibleValid || blocked != lastBlocked;
-					if (changed) {
-						// The planet card is positioned within the centered UI canvas on ultrawide.
-						const float canvasWidth = std::min(W, H * (16.f / 9.f));
-						const float canvasLeft = (W - canvasWidth) * 0.5f;
-						const float cardLeft = canvasLeft + canvasWidth * 0.02f;
-						const float cardRight = canvasLeft + canvasWidth * 0.26f;
-						auto overlaps = [](const SmQuad& q, float left, float top, float right, float bottom) {
-							const auto [x0, x1] = std::minmax({q.p[0].x, q.p[1].x, q.p[2].x, q.p[3].x});
-							const auto [y0, y1] = std::minmax({q.p[0].y, q.p[1].y, q.p[2].y, q.p[3].y});
-							return x1 >= left && x0 <= right && y1 >= top && y0 <= bottom;
-						};
-						s_visible.clear();
-						for (const SmQuad& q : s_quads) {
-							if ((q.p[0].y + q.p[1].y + q.p[2].y + q.p[3].y) * 0.25f > H * 0.90f) continue;
-							if (overlaps(q, cardLeft, H * 0.04f, cardRight, H * 0.76f)) continue;
-							if (blocked && overlaps(q, W * 0.29f, H * 0.27f, W * 0.71f, H * 0.62f)) continue;
-							s_visible.push_back(q);
-						}
-						lastBlocked = blocked;
-						visibleValid = true;
-					}
-					// The ordinary Present path keeps the card/prompt exclusions.
-					// Upload the filtered batch once rather than expanding every square
-					// to four ImGui vertices and six indices on every stationary frame.
-					drawPresentBatch = canBatch && !preUI && !s_visible.empty() && publish(s_visible, changed);
-					if (!drawPresentBatch) {
-						// ImGui fallback for other formats or an unavailable batch.
-						const ImVec2 uv = ImGui::GetFontTexUvWhitePixel();
-						for (size_t base = 0; base < s_visible.size(); base += 8000) {   // batches keep the vertex count of one reserve small
-							const size_t n = std::min<size_t>(8000, s_visible.size() - base);
-							dl->PrimReserve(static_cast<int>(n) * 6, static_cast<int>(n) * 4);
-							for (size_t k = 0; k < n; ++k) {
-								const SmQuad& q = s_visible[base + k];
-								const ImDrawIdx vi = static_cast<ImDrawIdx>(dl->_VtxCurrentIdx);
-								dl->PrimWriteVtx(q.p[0], uv, q.col); dl->PrimWriteVtx(q.p[1], uv, q.col); dl->PrimWriteVtx(q.p[2], uv, q.col); dl->PrimWriteVtx(q.p[3], uv, q.col);
-								dl->PrimWriteIdx(vi); dl->PrimWriteIdx(vi + 1); dl->PrimWriteIdx(vi + 2); dl->PrimWriteIdx(vi); dl->PrimWriteIdx(vi + 2); dl->PrimWriteIdx(vi + 3);
-							}
-						}
-					}
+					if (terrainPublished.load()) RememberPublished(quads, f.generation, preUI);
 				}
-
-			} // resource quads
-
-			// "if I build here": outpost-radius circle around the mouse cursor (the map centre when the cursor is not over terrain)
-			float bx = cam.tx, by = cam.ty;
-			const auto range = ResolveRings(g_overlayInner, g_overlayOuter);
-			bool continuousView = false;
-			{
-				// with a prompt open the mouse belongs to the prompt: keep the last point so the "Build at the +" numbers do not change under it
-				static float s_curX = 0, s_curY = 0; static bool s_curOk = false;
-				static SMCamera pointCamera{};
-				static int pointGeneration = -1;
-				static float pointW = 0, pointH = 0;
-				static DWORD pointFrame = 0;
-				static int lastFrameGeneration = -1;
-				const int generation = mapGeneration;
-				continuousView = tickNow - pointFrame < 500 && generation == lastFrameGeneration;
-				lastFrameGeneration = generation;
-				const bool samePointView = s_curOk && continuousView && W == pointW && H == pointH && generation == pointGeneration && pointCamera.tx == cam.tx && pointCamera.ty == cam.ty && pointCamera.tz == cam.tz && pointCamera.dist == cam.dist && std::memcmp(pointCamera.proj, cam.proj, sizeof(cam.proj)) == 0;
-				pointFrame = tickNow;
-				float gx, gy;
-				int pointSource = 0; // 0=map center, 1=cursor ground, 2=held during a transient miss, 3=prompt
-				if (g_menuBlocksMap && samePointView) { bx = s_curX; by = s_curY; pointSource = 3; }
-				else {
-					if (CursorGround(cam, W, H, &gx, &gy, camSame && continuousView, depth) && (!haveBounds || (gx >= bnd[0] && gx <= bnd[2] && gy >= bnd[1] && gy <= bnd[3]))) {
-						bx = gx; by = gy; pointSource = 1;
-						s_curX = bx; s_curY = by; s_curOk = true; pointCamera = cam; pointGeneration = generation; pointW = W; pointH = H;
-					} else if (samePointView) { bx = s_curX; by = s_curY; pointSource = 2; }
-					else s_curOk = false;
-				}
-				static int lastPointSource = -1;
-				if (pointSource != lastPointSource) { RS_VERBOSE_LOG("surface rings: pointSource=%s center=(%.1f,%.1f) planeZ=%.1f", pointSource == 1 ? "cursor-ground" : pointSource == 2 ? "held-same-view" : pointSource == 3 ? "prompt-held" : "map-center", bx, by, cam.tz); lastPointSource = pointSource; }
+				terrainWanted = terrainPublished.load();
+				return terrainWanted;
+			};
+			// On a first frame or isolated missed composite, wait for the next native pass.
+			// Painting at Present here would briefly cover the native POIs.
+			if (preUI) publish(g_surfQuads, f.rebuild);
+			if (preUI || recorded) return;
+			const bool blocked = g_menuBlocksMap.load();
+			static bool lastBlocked = false;
+			const bool changed = !g_surfVisibleValid || blocked != lastBlocked;
+			if (changed) {
+				FilterVisibleQuads(W, H, blocked);
+				lastBlocked = blocked;
+				g_surfVisibleValid = true;
 			}
-			{
-				// Keep the existing smoothed XY center for rings, coordinates and area queries.
-				static bool s_have = false;
-				static float s_bx = 0, s_by = 0;
-				if (s_have && continuousView) {
-					const float delta = std::hypot(bx - s_bx, by - s_by);
-					if (delta > 0.01f && delta < 60.f) {
-						bx = s_bx + (bx - s_bx) * 0.5f;
-						by = s_by + (by - s_by) * 0.5f;
-					}
+			// Upload the filtered batch once rather than expanding every square
+			// to four ImGui vertices and six indices on every stationary frame.
+			drawPresentBatch = canBatch && !g_surfVisible.empty() && publish(g_surfVisible, changed);
+			if (drawPresentBatch) return;
+			// ImGui fallback for other formats or an unavailable batch.
+			const ImVec2 uv = ImGui::GetFontTexUvWhitePixel();
+			for (size_t base = 0; base < g_surfVisible.size(); base += 8000) {   // batches keep the vertex count of one reserve small
+				const size_t n = std::min<size_t>(8000, g_surfVisible.size() - base);
+				dl->PrimReserve(static_cast<int>(n) * 6, static_cast<int>(n) * 4);
+				for (size_t k = 0; k < n; ++k) {
+					const SmQuad& q = g_surfVisible[base + k];
+					const ImDrawIdx vi = static_cast<ImDrawIdx>(dl->_VtxCurrentIdx);
+					dl->PrimWriteVtx(q.p[0], uv, q.col); dl->PrimWriteVtx(q.p[1], uv, q.col); dl->PrimWriteVtx(q.p[2], uv, q.col); dl->PrimWriteVtx(q.p[3], uv, q.col);
+					dl->PrimWriteIdx(vi); dl->PrimWriteIdx(vi + 1); dl->PrimWriteIdx(vi + 2); dl->PrimWriteIdx(vi); dl->PrimWriteIdx(vi + 2); dl->PrimWriteIdx(vi + 3);
 				}
-				const float radii[] = { range.primary, range.outer };
-				const float ringZ = cam.tz;
-				static SurfaceRing cached[2];
-				static unsigned sampledRevision = 0;
-				static DWORD sampledAt = 0, lastReport = 0;
-				static float centerZ = NAN;
-				static bool retry = false;
-				const bool blocked = g_menuBlocksMap.load();
-				const bool sameCenter = s_have && continuousView && bx == s_bx && by == s_by;
-				const bool sameRadii = cached[0].radius == radii[0] && cached[1].radius == radii[1];
-				const unsigned revision = TerrainRevision();
-				const bool refresh = !sameCenter || !sameRadii || retry ||
-					(revision != sampledRevision && (!sampledRevision || !camSame || tickNow - sampledAt >= 1000));
-				if (!blocked && refresh) {
-					// Never wait on the worker or join samples from two different grid updates.
+			}
+		}
+
+		// "if I build here": the point under the mouse cursor (the map centre when the cursor is not over terrain).
+		// Returns true when this frame continues a recent view of the same map generation.
+		bool ResolveBuildPoint(const SurfaceFrame& f, float& bx, float& by)
+		{
+			const SMCamera& cam = *f.cam;
+			const float W = f.W, H = f.H;
+			bx = cam.tx; by = cam.ty;
+			// with a prompt open the mouse belongs to the prompt: keep the last point so the "Build at the +" numbers do not change under it
+			static float s_curX = 0, s_curY = 0; static bool s_curOk = false;
+			static SMCamera pointCamera{};
+			static int pointGeneration = -1;
+			static float pointW = 0, pointH = 0;
+			static DWORD pointFrame = 0;
+			static int lastFrameGeneration = -1;
+			const int generation = f.generation;
+			const bool continuousView = f.tickNow - pointFrame < 500 && generation == lastFrameGeneration;
+			lastFrameGeneration = generation;
+			const bool samePointView = s_curOk && continuousView && W == pointW && H == pointH && generation == pointGeneration && pointCamera.tx == cam.tx && pointCamera.ty == cam.ty && pointCamera.tz == cam.tz && pointCamera.dist == cam.dist && std::memcmp(pointCamera.proj, cam.proj, sizeof(cam.proj)) == 0;
+			pointFrame = f.tickNow;
+			float gx, gy;
+			int pointSource = 0; // 0=map center, 1=cursor ground, 2=held during a transient miss, 3=prompt
+			if (g_menuBlocksMap && samePointView) { bx = s_curX; by = s_curY; pointSource = 3; }
+			else {
+				if (CursorGround(cam, W, H, &gx, &gy, f.camSame && continuousView, f.depth) && (!f.haveBounds || (gx >= f.bounds[0] && gx <= f.bounds[2] && gy >= f.bounds[1] && gy <= f.bounds[3]))) {
+					bx = gx; by = gy; pointSource = 1;
+					s_curX = bx; s_curY = by; s_curOk = true; pointCamera = cam; pointGeneration = generation; pointW = W; pointH = H;
+				} else if (samePointView) { bx = s_curX; by = s_curY; pointSource = 2; }
+				else s_curOk = false;
+			}
+			static int lastPointSource = -1;
+			if (pointSource != lastPointSource) { RS_VERBOSE_LOG("surface rings: pointSource=%s center=(%.1f,%.1f) planeZ=%.1f", pointSource == 1 ? "cursor-ground" : pointSource == 2 ? "held-same-view" : pointSource == 3 ? "prompt-held" : "map-center", bx, by, cam.tz); lastPointSource = pointSource; }
+			return continuousView;
+		}
+
+		// Smooths the build point, re-samples the ring heights when needed and draws the rings and the cross-hair. The point is updated in place.
+		void DrawBuildRings(const SurfaceFrame& f, RingRange range, bool continuousView, float& bx, float& by, ImDrawList* dl)
+		{
+			const SMCamera& cam = *f.cam;
+			// Keep the existing smoothed XY center for rings, coordinates and area queries.
+			static bool s_have = false;
+			static float s_bx = 0, s_by = 0;
+			if (s_have && continuousView) {
+				const float delta = std::hypot(bx - s_bx, by - s_by);
+				if (delta > 0.01f && delta < 60.f) {
+					bx = s_bx + (bx - s_bx) * 0.5f;
+					by = s_by + (by - s_by) * 0.5f;
+				}
+			}
+			const float radii[] = { range.primary, range.outer };
+			const float ringZ = cam.tz;
+			static SurfaceRing cached[2];
+			static unsigned sampledRevision = 0;
+			static DWORD sampledAt = 0, lastReport = 0;
+			static float sampledX = 0, sampledY = 0;   // where the ring heights were last sampled
+			static float centerZ = NAN;
+			static bool retry = false;
+			const bool blocked = g_menuBlocksMap.load();
+			const bool continuous = s_have && continuousView;
+			const bool sameCenter = continuous && bx == s_bx && by == s_by;
+			const bool sameRadii = cached[0].radius == radii[0] && cached[1].radius == radii[1];
+			const unsigned revision = TerrainRevision();
+			// A moving cursor would otherwise re-sample up to ~1000 heights every frame. Sample after the point has moved 8 m, or 100 ms after
+			// it moved at all (so the rings settle once the mouse stops); in between the rings are only re-projected at the new point.
+			const float moved = std::hypot(bx - sampledX, by - sampledY);
+			const bool centerStale = !continuous || moved >= 8.f || (moved > 0.f && f.tickNow - sampledAt >= 100);
+			const bool refresh = centerStale || !sameRadii || retry ||
+				(revision != sampledRevision && (!sampledRevision || !f.camSame || f.tickNow - sampledAt >= 1000));
+			if (!blocked && refresh) {
+				// Never wait on the worker or join samples from two different grid updates.
+				centerZ = NAN;
+				for (int i = 0; i < 2; ++i) {
+					auto& ring = cached[i];
+					ring.SetRadius(radii[i]);
+					if (ring.count && !(revision & 1u)) ring.Sample(bx, by);
+				}
+				if (!(revision & 1u)) TerrainHeightRobust(bx, by, &centerZ, true);
+				retry = (revision & 1u) || TerrainRevision() != revision || MapGeneration() != f.generation;
+				if (retry) {
+					for (auto& ring : cached) ring.terrain = false;
 					centerZ = NAN;
-					for (int i = 0; i < 2; ++i) {
-						auto& ring = cached[i];
-						ring.SetRadius(radii[i]);
-						if (ring.count && !(revision & 1u)) ring.Sample(bx, by);
-					}
-					if (!(revision & 1u)) TerrainHeightRobust(bx, by, &centerZ, true);
-					retry = (revision & 1u) || TerrainRevision() != revision || MapGeneration() != mapGeneration;
-					if (retry) {
-						for (auto& ring : cached) ring.terrain = false;
-						centerZ = NAN;
-					} else {
-						sampledRevision = revision;
-						sampledAt = tickNow;
-						if (VerboseLogsEnabled() && (!lastReport || tickNow - lastReport >= 5000)) {
-							lastReport = tickNow;
-							for (const auto& ring : cached) if (ring.count)
-								RS_VERBOSE_LOG("surface ring terrain: radius=%.2f mode=%s supported=%d/%d spikes=%d filled=%d revision=%u",
-									ring.radius, ring.terrain ? "terrain" : "flat", ring.supported, ring.count, ring.spikes, ring.terrain ? ring.filled : 0, revision);
-						}
+				} else {
+					sampledRevision = revision;
+					sampledAt = f.tickNow;
+					sampledX = bx; sampledY = by;
+					if (VerboseLogsEnabled() && (!lastReport || f.tickNow - lastReport >= 5000)) {
+						lastReport = f.tickNow;
+						for (const auto& ring : cached) if (ring.count)
+							RS_VERBOSE_LOG("surface ring terrain: radius=%.2f mode=%s supported=%d/%d spikes=%d filled=%d revision=%u",
+								ring.radius, ring.terrain ? "terrain" : "flat", ring.supported, ring.count, ring.spikes, ring.terrain ? ring.filled : 0, revision);
 					}
 				}
-				unsigned drawnMask = 0;
-				for (int pass = 0; !blocked && pass < 2; ++pass) {
-					const int ri = MatchesBeacon(radii[0]) ? 1 - pass : pass;
-					auto& ring = cached[ri];
-					const float R = radii[ri];
-					if (!ring.count) continue;
-					if (refresh || !camSame) ring.Project(pr, bx, by, ringZ);
-					for (int first = 0; first <= ring.count;) {
-						int end = first;
-						while (end <= ring.count && ring.valid[end]) ++end;
-						if (end - first > 1) {
-							dl->AddPolyline(ring.points + first, end - first, RingColor(R, 230), ImDrawFlags_None, ri == 0 ? 2.f : 1.5f);
-							drawnMask |= 1u << ri;
-						}
-						first = end + 1;
+			} else if (!blocked && !sameCenter && !(revision & 1u)) {
+				// Not re-sampled, but the point moved: keep the cross-hair on the ground.
+				float z = NAN;
+				if (TerrainHeightRobust(bx, by, &z, true)) centerZ = z;
+			}
+			unsigned drawnMask = 0;
+			for (int pass = 0; !blocked && pass < 2; ++pass) {
+				const int ri = MatchesBeacon(radii[0]) ? 1 - pass : pass;
+				auto& ring = cached[ri];
+				const float R = radii[ri];
+				if (!ring.count) continue;
+				if (refresh || !f.camSame || !sameCenter) ring.Project(f.pr, bx, by, ringZ);
+				for (int first = 0; first <= ring.count;) {
+					int end = first;
+					while (end <= ring.count && ring.valid[end]) ++end;
+					if (end - first > 1) {
+						dl->AddPolyline(ring.points + first, end - first, RingColor(R, 230), ImDrawFlags_None, ri == 0 ? 2.f : 1.5f);
+						drawnMask |= 1u << ri;
 					}
-				}
-				static unsigned lastMask = ~0u;
-				if (drawnMask != lastMask) { RS_VERBOSE_LOG("surface rings: projectedDrawMask=%u menuBlocked=%d planeZ=%.1f cameraDistance=%.1f", drawnMask, g_menuBlocksMap.load() ? 1 : 0, ringZ, cam.dist); lastMask = drawnMask; }
-				// Project the existing center onto supported ground when available.
-				s_bx = bx; s_by = by; s_have = !blocked;
-				ImVec2 ctr;
-				if (!g_menuBlocksMap && pr.Project(bx, by, std::isfinite(centerZ) ? centerZ : ringZ, ctr)) {
-					dl->AddLine(ImVec2(ctr.x - 9, ctr.y), ImVec2(ctr.x + 9, ctr.y), IM_COL32(255, 255, 255, 230), 2.f);
-					dl->AddLine(ImVec2(ctr.x, ctr.y - 9), ImVec2(ctr.x, ctr.y + 9), IM_COL32(255, 255, 255, 230), 2.f);
+					first = end + 1;
 				}
 			}
+			static unsigned lastMask = ~0u;
+			if (drawnMask != lastMask) { RS_VERBOSE_LOG("surface rings: projectedDrawMask=%u menuBlocked=%d planeZ=%.1f cameraDistance=%.1f", drawnMask, g_menuBlocksMap.load() ? 1 : 0, ringZ, cam.dist); lastMask = drawnMask; }
+			// Project the existing center onto supported ground when available.
+			s_bx = bx; s_by = by; s_have = !blocked;
+			ImVec2 ctr;
+			if (!g_menuBlocksMap && f.pr.Project(bx, by, std::isfinite(centerZ) ? centerZ : ringZ, ctr)) {
+				dl->AddLine(ImVec2(ctr.x - 9, ctr.y), ImVec2(ctr.x + 9, ctr.y), IM_COL32(255, 255, 255, 230), 2.f);
+				dl->AddLine(ImVec2(ctr.x, ctr.y - 9), ImVec2(ctr.x, ctr.y + 9), IM_COL32(255, 255, 255, 230), 2.f);
+			}
+		}
 
-			if (!mv.valid) return; // Resource legend/panel await a valid scan; rings above remain visible.
+		// One legend line: a colour swatch and its text.
+		void DrawLegendRow(ImDrawList* dl, float x, float y, ImU32 swatch, const char* text)
+		{
+			dl->AddRectFilled(ImVec2(x, y + 2), ImVec2(x + 12, y + 14), swatch);
+			dl->AddText(ImVec2(x + 20, y), IM_COL32(235, 235, 235, 235), text);
+		}
 
-			// legend, top-right
-			const float lx = W - 330.f, ly = 70.f;
+		// Top right: the nearest deposit of every resource, the player's biome and the biome swatches in view. Returns the y below it.
+		float DrawNearestLegend(const MapView& mv, float W, float lx, float ly, ImDrawList* dl)
+		{
 			const auto extraRows = int(!mv.playerBiome.empty()) + std::count_if(mv.swatches.begin(), mv.swatches.end(), [](const auto& b) { return b.visible; });
 			dl->AddRectFilled(ImVec2(lx - 10, ly - 8), ImVec2(W - 20, ly + 26.f + (mv.legend.size() + extraRows) * 20.f), IM_COL32(10, 12, 16, 200), 4.f);
 			dl->AddText(ImVec2(lx, ly), IM_COL32(255, 255, 255, 230), "Nearest to you");
 			float yy = ly + 22.f;
-			for (const auto& e2 : mv.legend) {
-				dl->AddRectFilled(ImVec2(lx, yy + 2), ImVec2(lx + 12, yy + 14), e2.color);
+			for (const auto& e : mv.legend) {
 				char line[96];
-				if (e2.nearest >= 0) snprintf(line, sizeof(line), "%-14s %6.0f m %s", e2.name.c_str(), e2.nearest, Compass(e2.bearing)); else snprintf(line, sizeof(line), "%-14s not found yet", e2.name.c_str());
-				dl->AddText(ImVec2(lx + 20, yy), IM_COL32(235, 235, 235, 235), line);
+				if (e.nearest >= 0) snprintf(line, sizeof(line), "%-14s %6.0f m %s", e.name.c_str(), e.nearest, Compass(e.bearing)); else snprintf(line, sizeof(line), "%-14s not found yet", e.name.c_str());
+				DrawLegendRow(dl, lx, yy, e.color, line);
 				yy += 20.f;
 			}
 			if (!mv.playerBiome.empty()) {
@@ -1509,99 +1231,155 @@ namespace rs
 				yy += 20.f;
 			}
 			for (const auto& biome : mv.swatches) if (biome.visible) {
-				dl->AddRectFilled(ImVec2(lx, yy + 2), ImVec2(lx + 12, yy + 14), biome.color);
-				dl->AddText(ImVec2(lx + 20, yy), IM_COL32(235, 235, 235, 235), biome.name.c_str());
+				DrawLegendRow(dl, lx, yy, biome.color, biome.name.c_str());
 				yy += 20.f;
 			}
-			{
-				const auto& summary = GetAreaSummary(bx, by, range);
-				const auto& area = summary.rows;
-				static const std::string paletteHint = GetKeys().palette > 0 ? KeyName(GetKeys().palette) + " - Toggle Color Palette" : "";
-				float y2 = yy + 10.f;
-				dl->AddRectFilled(ImVec2(lx - 10, y2 - 6.f), ImVec2(W - 20, y2 + 68.f + (g_mapCoordinates ? 100.f : 0.f) + (std::max<size_t>(1, area.size()) + summary.hasOuter + !paletteHint.empty()) * 20.f), IM_COL32(10, 12, 16, 200), 4.f);
-				char hd[96];
-				snprintf(hd, sizeof(hd), "Build at the +%s", range.primary && summary.partial ? "  partial scan" : "");
-				dl->AddText(ImVec2(lx, y2), IM_COL32(255, 255, 255, 230), hd);
-				y2 += 22.f;
-				static DWORD coordinateTick = 0;
-				static int coordinateGeneration = -1;
-				static float pointX = NAN, pointY = NAN, pointZ = NAN;
-				static bool wasEnabled = false;
-				const bool fresh = !continuousView || mapGeneration != coordinateGeneration || g_mapCoordinates != wasEnabled;
-				const bool heartbeat = tickNow - coordinateTick >= 1000;
-				if (fresh || pointX != bx || pointY != by || depthChanged || heightsChanged || heartbeat) {
-					coordinateGeneration = mapGeneration;
-					if (fresh || heartbeat) coordinateTick = tickNow;
-					pointX = bx; pointY = by;
-					if (!TerrainHeightRobust(bx, by, &pointZ)) pointZ = NAN;
-					if (g_mapCoordinates)
-						RequestMapCoordinates(bx, by, pointZ, fresh);
-				}
-				wasEnabled = g_mapCoordinates;
-				CoordinateEstimate playerEstimate, pointEstimate;
-				if (g_mapCoordinates) GetCoordinateEstimates(playerEstimate, pointEstimate);
-				const float* xyz = pointEstimate.valid ? pointEstimate.xyz : nullptr;
-				char selectedXY[112], selectedZ[112];
-				snprintf(selectedXY, sizeof(selectedXY), "Cell XY: %.1f, %.1f m", xyz ? xyz[0] : bx, xyz ? xyz[1] : by);
-				const float z = xyz ? xyz[2] : pointZ;
-				if (std::isfinite(z)) snprintf(selectedZ, sizeof(selectedZ), "Cell Ground Z: %.1f m", z);
-				else snprintf(selectedZ, sizeof(selectedZ), "Cell Ground Z: unavailable");
-				dl->AddText(ImVec2(lx, y2), IM_COL32(210, 210, 210, 230), selectedXY);
-				y2 += 20.f;
-				dl->AddText(ImVec2(lx, y2), IM_COL32(210, 210, 210, 230), selectedZ);
-				y2 += 20.f;
-				if (g_mapCoordinates) {
-					auto drawEstimate = [&](const char* role, const CoordinateEstimate& value) {
-						char lat[64] = "unavailable", lon[64] = "unavailable", line[112];
-						if (value.valid) { FormatGeoAngle(lat, sizeof(lat), value.latitude, true); FormatGeoAngle(lon, sizeof(lon), value.longitude, false); }
-						snprintf(line, sizeof(line), "%s Lat(Y): %s", role, lat);
-						dl->AddText(ImVec2(lx, y2), IM_COL32(210, 210, 210, 230), line); y2 += 20.f;
-						snprintf(line, sizeof(line), "       Lon(X): %s", lon);
-						dl->AddText(ImVec2(lx, y2), IM_COL32(210, 210, 210, 230), line); y2 += 20.f;
-					};
-					drawEstimate("Player", playerEstimate); drawEstimate("Point", pointEstimate);
-					dl->AddText(ImVec2(lx, y2), IM_COL32(175, 175, 175, 230), g_coordinateDMS ? "Estimated DMS" : "Estimated radians"); y2 += 20.f;
-				}
-				if (area.empty()) dl->AddText(ImVec2(lx, y2), IM_COL32(200, 200, 200, 220), !range.primary ? "Area rings disabled" : summary.partial ? "No resources found yet" : "No resources found");
-				bool outer = false;
-				for (const auto& e3 : area) {
-					if (e3.outerOnly && !outer) {
-						dl->AddText(ImVec2(lx, y2), IM_COL32(210, 210, 210, 230), "----- Outer Radius -----");
-						outer = true; y2 += 20.f;
-					}
-					dl->AddRectFilled(ImVec2(lx, y2 + 2), ImVec2(lx + 12, y2 + 14), e3.color);
-					char l3[96];
-					snprintf(l3, sizeof(l3), "%-14s %3.0f%%", e3.name.c_str(), e3.coverage * 100.f);
-					dl->AddText(ImVec2(lx + 20, y2), IM_COL32(235, 235, 235, 235), l3);
-					y2 += 20.f;
-				}
-				if (area.empty()) y2 += 20.f;
-				if (!paletteHint.empty()) dl->AddText(ImVec2(lx, y2), IM_COL32(210, 210, 210, 230), paletteHint.c_str());
+			return yy;
+		}
+
+		// "Build at the +": the selected point's coordinates and the resources inside the configured rings.
+		void DrawBuildPanel(const SurfaceFrame& f, RingRange range, bool continuousView, float bx, float by, float W, float lx, float yy, ImDrawList* dl)
+		{
+			const auto& summary = GetAreaSummary(bx, by, range);
+			const auto& area = summary.rows;
+			static const std::string paletteHint = GetKeys().palette > 0 ? KeyName(GetKeys().palette) + " - Toggle Color Palette" : "";
+			float y2 = yy + 10.f;
+			dl->AddRectFilled(ImVec2(lx - 10, y2 - 6.f), ImVec2(W - 20, y2 + 68.f + (g_mapCoordinates ? 100.f : 0.f) + (std::max<size_t>(1, area.size()) + summary.hasOuter + !paletteHint.empty()) * 20.f), IM_COL32(10, 12, 16, 200), 4.f);
+			char hd[96];
+			snprintf(hd, sizeof(hd), "Build at the +%s", range.primary && summary.partial ? "  partial scan" : "");
+			dl->AddText(ImVec2(lx, y2), IM_COL32(255, 255, 255, 230), hd);
+			y2 += 22.f;
+			static DWORD coordinateTick = 0;
+			static int coordinateGeneration = -1;
+			static float pointX = NAN, pointY = NAN, pointZ = NAN;
+			static bool wasEnabled = false;
+			const bool fresh = !continuousView || f.generation != coordinateGeneration || g_mapCoordinates != wasEnabled;
+			const bool heartbeat = f.tickNow - coordinateTick >= 1000;
+			if (fresh || pointX != bx || pointY != by || f.depthChanged || f.heightsChanged || heartbeat) {
+				coordinateGeneration = f.generation;
+				if (fresh || heartbeat) coordinateTick = f.tickNow;
+				pointX = bx; pointY = by;
+				if (!TerrainHeightRobust(bx, by, &pointZ)) pointZ = NAN;
+				if (g_mapCoordinates)
+					RequestMapCoordinates(bx, by, pointZ, fresh);
 			}
-			{   // scale bar: how far the map is zoomed (pixels per metre at the point the camera looks at)
-				static const float steps[] = { 10, 25, 50, 100, 250, 500, 1000, 2000, 5000, 10000 };
-				float len = steps[0];
-				for (float s : steps) { len = s; if (s * ppm >= 110.f) break; }
-				const float px = len * ppm;
-				char lab[48];
-				if (len >= 1000.f) snprintf(lab, sizeof(lab), "%.0f km", len / 1000.f); else snprintf(lab, sizeof(lab), "%.0f m", len);
-				const ImVec2 ts = ImGui::CalcTextSize(lab);
-				const float cx = W * 0.5f, y0 = 12.f;
-				dl->AddRectFilled(ImVec2(cx - px * 0.5f - 12.f, y0 - 4.f), ImVec2(cx + px * 0.5f + 12.f, y0 + 12.f + ts.y), IM_COL32(10, 12, 16, 200), 4.f);
-				const ImU32 white = IM_COL32(255, 255, 255, 235);
-				dl->AddLine(ImVec2(cx - px * 0.5f, y0 + 4.f), ImVec2(cx + px * 0.5f, y0 + 4.f), white, 2.f);
-				dl->AddLine(ImVec2(cx - px * 0.5f, y0), ImVec2(cx - px * 0.5f, y0 + 8.f), white, 2.f);
-				dl->AddLine(ImVec2(cx + px * 0.5f, y0), ImVec2(cx + px * 0.5f, y0 + 8.f), white, 2.f);
-				dl->AddText(ImVec2(cx - ts.x * 0.5f, y0 + 10.f), white, lab);
+			wasEnabled = g_mapCoordinates;
+			CoordinateEstimate playerEstimate, pointEstimate;
+			if (g_mapCoordinates) GetCoordinateEstimates(playerEstimate, pointEstimate);
+			const float* xyz = pointEstimate.valid ? pointEstimate.xyz : nullptr;
+			char selectedXY[112], selectedZ[112];
+			snprintf(selectedXY, sizeof(selectedXY), "Cell XY: %.1f, %.1f m", xyz ? xyz[0] : bx, xyz ? xyz[1] : by);
+			const float z = xyz ? xyz[2] : pointZ;
+			if (std::isfinite(z)) snprintf(selectedZ, sizeof(selectedZ), "Cell Ground Z: %.1f m", z);
+			else snprintf(selectedZ, sizeof(selectedZ), "Cell Ground Z: unavailable");
+			dl->AddText(ImVec2(lx, y2), IM_COL32(210, 210, 210, 230), selectedXY);
+			y2 += 20.f;
+			dl->AddText(ImVec2(lx, y2), IM_COL32(210, 210, 210, 230), selectedZ);
+			y2 += 20.f;
+			if (g_mapCoordinates) {
+				auto drawEstimate = [&](const char* role, const CoordinateEstimate& value) {
+					char lat[64] = "unavailable", lon[64] = "unavailable", line[112];
+					if (value.valid) { FormatGeoAngle(lat, sizeof(lat), value.latitude, true); FormatGeoAngle(lon, sizeof(lon), value.longitude, false); }
+					snprintf(line, sizeof(line), "%s Lat(Y): %s", role, lat);
+					dl->AddText(ImVec2(lx, y2), IM_COL32(210, 210, 210, 230), line); y2 += 20.f;
+					snprintf(line, sizeof(line), "       Lon(X): %s", lon);
+					dl->AddText(ImVec2(lx, y2), IM_COL32(210, 210, 210, 230), line); y2 += 20.f;
+				};
+				drawEstimate("Player", playerEstimate); drawEstimate("Point", pointEstimate);
+				dl->AddText(ImVec2(lx, y2), IM_COL32(175, 175, 175, 230), g_coordinateDMS ? "Estimated DMS" : "Estimated radians"); y2 += 20.f;
 			}
+			if (area.empty()) dl->AddText(ImVec2(lx, y2), IM_COL32(200, 200, 200, 220), !range.primary ? "Area rings disabled" : summary.partial ? "No resources found yet" : "No resources found");
+			bool outer = false;
+			for (const auto& e : area) {
+				if (e.outerOnly && !outer) {
+					dl->AddText(ImVec2(lx, y2), IM_COL32(210, 210, 210, 230), "----- Outer Radius -----");
+					outer = true; y2 += 20.f;
+				}
+				char line[96];
+				snprintf(line, sizeof(line), "%-14s %3.0f%%", e.name.c_str(), e.coverage * 100.f);
+				DrawLegendRow(dl, lx, y2, e.color, line);
+				y2 += 20.f;
+			}
+			if (area.empty()) y2 += 20.f;
+			if (!paletteHint.empty()) dl->AddText(ImVec2(lx, y2), IM_COL32(210, 210, 210, 230), paletteHint.c_str());
+		}
+
+		// Scale bar: how far the map is zoomed (pixels per metre at the point the camera looks at).
+		void DrawScaleBar(float W, float ppm, ImDrawList* dl)
+		{
+			static const float steps[] = { 10, 25, 50, 100, 250, 500, 1000, 2000, 5000, 10000 };
+			float len = steps[0];
+			for (float s : steps) { len = s; if (s * ppm >= 110.f) break; }
+			const float px = len * ppm;
+			char lab[48];
+			if (len >= 1000.f) snprintf(lab, sizeof(lab), "%.0f km", len / 1000.f); else snprintf(lab, sizeof(lab), "%.0f m", len);
+			const ImVec2 ts = ImGui::CalcTextSize(lab);
+			const float cx = W * 0.5f, y0 = 12.f;
+			dl->AddRectFilled(ImVec2(cx - px * 0.5f - 12.f, y0 - 4.f), ImVec2(cx + px * 0.5f + 12.f, y0 + 12.f + ts.y), IM_COL32(10, 12, 16, 200), 4.f);
+			const ImU32 white = IM_COL32(255, 255, 255, 235);
+			dl->AddLine(ImVec2(cx - px * 0.5f, y0 + 4.f), ImVec2(cx + px * 0.5f, y0 + 4.f), white, 2.f);
+			dl->AddLine(ImVec2(cx - px * 0.5f, y0), ImVec2(cx - px * 0.5f, y0 + 8.f), white, 2.f);
+			dl->AddLine(ImVec2(cx + px * 0.5f, y0), ImVec2(cx + px * 0.5f, y0 + 8.f), white, 2.f);
+			dl->AddText(ImVec2(cx - ts.x * 0.5f, y0 + 10.f), white, lab);
+		}
+
+		void DrawSurfaceMapOverlay(const SMCamera& cam)
+		{
+			if (!cam.hasProj) return;
+			ImGuiIO& io = ImGui::GetIO();
+			const float W = io.DisplaySize.x, H = io.DisplaySize.y;
+			if (!(W >= 1 && H >= 1)) return;
+
+			DepthTick(g_dev, g_queue, cam, W, H);
+			float pp[3]{};
+			const bool playerOK = GetPlayerPos(pp);
+			static int lastPlayerOK = -1;
+			if (lastPlayerOK != static_cast<int>(playerOK)) { RS_VERBOSE_LOG("surface visibility: playerAvailable=%d", playerOK); lastPlayerOK = playerOK; }
+			if (!playerOK) return;
+
+			const SurfaceFrame f = PlanSurfaceFrame(cam, W, H, pp);
+			if (VerboseLogsEnabled()) g_redraw.Observe(f, g_surfKey, g_surfQuads.size());
+
+			MapView& mv = g_surfView;
+			GetMapView(mv, f.requestedHalf, cam.tx - pp[0], cam.ty - pp[1], f.ppm * 2.f * f.requestedHalf, f.Bounds(), f.refreshCells, g_surfCoarse);
+			if (f.generation != MapGeneration()) { g_surfKey.valid = false; return; }
+			if (!mv.valid) {
+				g_surfKey.valid = false;
+				mv.legend.clear();
+				mv.playerBiome.clear();
+			}
+			MapSetInterest(true, cam.tx, cam.ty, std::min(cam.dist, 5000.f));
+			static int lastValid = -1;
+			if (lastValid != static_cast<int>(mv.valid)) { RS_VERBOSE_LOG("surface visibility: resourceMapValid=%d scanning=%d; rings independent of resource scan", mv.valid, mv.scanning); lastValid = mv.valid; }
+
+			ImDrawList* dl = ImGui::GetBackgroundDrawList();
+			if (mv.valid) { // Only resource quads depend on scan availability.
+				if (f.rebuild) BuildSurfaceQuads(f, mv);
+				SubmitSurfaceQuads(f, dl);
+			}
+
+			float bx, by;
+			const bool continuousView = ResolveBuildPoint(f, bx, by);
+			const auto range = ResolveRings(g_overlayInner, g_overlayOuter);
+			DrawBuildRings(f, range, continuousView, bx, by, dl);
+
+			if (!mv.valid) return; // Resource legend/panel await a valid scan; rings above remain visible.
+			const float lx = W - 330.f;
+			const float below = DrawNearestLegend(mv, W, lx, 70.f, dl);
+			DrawBuildPanel(f, range, continuousView, bx, by, W, lx, below, dl);
+			DrawScaleBar(W, f.ppm, dl);
 		}
 
 		void Render(IDXGISwapChain* sc)
 		{
-			IDXGISwapChain3* sc3 = nullptr;
-			if (FAILED(sc->QueryInterface(IID_PPV_ARGS(&sc3)))) return;
-			const UINT idx = sc3->GetCurrentBackBufferIndex();
-			sc3->Release();
+			// The swapchain interface is looked up once and kept (released on a different swapchain and in CleanupInit), not queried every frame.
+			if (!g_sc3 || g_scOwner != sc) {
+				g_sc3.Reset();
+				g_scOwner = nullptr;
+				if (FAILED(sc->QueryInterface(IID_PPV_ARGS(&g_sc3)))) return;
+				g_scOwner = sc;
+			}
+			const UINT idx = g_sc3->GetCurrentBackBufferIndex();
 			if (idx >= g_frames.size()) return;
 			auto& f = g_frames[idx];
 
@@ -1689,6 +1467,7 @@ namespace rs
 		HRESULT STDMETHODCALLTYPE HookPresentImpl(IDXGISwapChain* sc, UINT sync, UINT flags)
 		{
 			terrainWanted = drawPresentBatch = false;
+			AgeTerrainReservations();
 			if (g_failed) SetViewsActive(false, false);   // overlay unusable: do no background work either
 			if (!g_failed && g_queue) {
 				if (!g_init) {
@@ -1812,15 +1591,18 @@ namespace rs
 
 	bool OverlayStop()
 	{
-		g_inputStop = true;
-		if (g_inputThread) { if (g_inputThread->joinable()) g_inputThread->join(); delete g_inputThread; g_inputThread = nullptr; }
-		PadStop();   // after the input thread, which polls the pad
 		if (g_init) {
-			// The depth copy uses this same queue. A new, confirmed signal
+			// Drain the GPU before touching anything else: when that cannot be confirmed we return false with the input thread (hotkeys)
+			// and every resource still alive. The depth copy uses this same queue. A new, confirmed signal
 			// covers even a copy whose own Signal failed after submission.
 			if (!WaitIdle()) return false;
 			for (const auto& slot : terrainPool)
 				if (slot.busy || (slot.value && !WaitFence(slot.fence.Get(), slot.value))) return false;
+		}
+		g_inputStop = true;
+		if (g_inputThread) { if (g_inputThread->joinable()) g_inputThread->join(); delete g_inputThread; g_inputThread = nullptr; }
+		PadStop();   // after the input thread, which polls the pad
+		if (g_init) {
 			ImGui_ImplDX12_Shutdown();
 			ImGui_ImplWin32_Shutdown();
 			ImGui::DestroyContext();
@@ -1829,7 +1611,10 @@ namespace rs
 		for (auto& slot : terrainPool) slot = {};
 		terrainPipeline.Reset();
 		terrainRoot.Reset();
-		CleanupInit();   // frames, command list, fence, heaps, device reference
+		std::vector<SmQuad>().swap(lastPublishedQuads);
+		std::vector<SmQuad>().swap(g_surfQuads);
+		std::vector<SmQuad>().swap(g_surfVisible);
+		CleanupInit();   // frames, command list, fence, heaps, device reference, cached swapchain interface
 		g_init = false;
 		if (auto* queue = g_queue.exchange(nullptr)) queue->Release();
 		return true;
@@ -1849,7 +1634,18 @@ namespace rs
 		IDXGIFactory4* fac = nullptr;
 		IDXGISwapChain1* sc1 = nullptr;
 		bool ok = false;
+		// Every hook this function creates, so a failure part-way can take back exactly those (MinHook itself stays initialised:
+		// other modules share it, and the caller owns its lifetime).
+		void* created[4]{};
+		int createdCount = 0;
+		bool anyEnabled = false;
+		auto createHook = [&](void* target, void* detour, void** original) {
+			if (MH_CreateHook(target, detour, original) != MH_OK) return false;
+			created[createdCount++] = target;
+			return true;
+		};
 		do {
+			if (!hwnd) break;
 			if (FAILED(D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&dev)))) break;
 			D3D12_COMMAND_QUEUE_DESC qd{};
 			qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
@@ -1870,27 +1666,43 @@ namespace rs
 			void* resizeAddr = scvt[13];
 			void* execAddr = qvt[10];
 
-			if (MH_Initialize() != MH_OK) break;
-			if (MH_CreateHook(presentAddr, reinterpret_cast<void*>(&HookPresent), reinterpret_cast<void**>(&oPresent)) != MH_OK) break;
-			if (MH_CreateHook(resizeAddr, reinterpret_cast<void*>(&HookResize), reinterpret_cast<void**>(&oResize)) != MH_OK) break;
-			if (MH_CreateHook(execAddr, reinterpret_cast<void*>(&HookExec), reinterpret_cast<void**>(&oExec)) != MH_OK) break;
+			const MH_STATUS init = MH_Initialize();
+			if (init != MH_OK && init != MH_ERROR_ALREADY_INITIALIZED) break;
+			if (!createHook(presentAddr, reinterpret_cast<void*>(&HookPresent), reinterpret_cast<void**>(&oPresent))) break;
+			if (!createHook(resizeAddr, reinterpret_cast<void*>(&HookResize), reinterpret_cast<void**>(&oResize))) break;
+			if (!createHook(execAddr, reinterpret_cast<void*>(&HookExec), reinterpret_cast<void**>(&oExec))) break;
 			{
 				auto pass = reinterpret_cast<void*>(addr::Resolve(addr::ScaleformComposite));
 				findPassResource = reinterpret_cast<FindPassResourceFn>(addr::Resolve(addr::FindPassResource));
-				const bool hooked = pass && findPassResource && addr::Resolve(addr::RenderGraphContext) && MH_CreateHook(pass, reinterpret_cast<void*>(&HookComposite),
-					reinterpret_cast<void**>(&originalComposite)) == MH_OK;
+				const bool hooked = pass && findPassResource && addr::Resolve(addr::RenderGraphContext)
+					&& createHook(pass, reinterpret_cast<void*>(&HookComposite), reinterpret_cast<void**>(&originalComposite));
 				if (!hooked) originalComposite = nullptr;
 				Log("surface composite: native pass hook %s", hooked ? "installed" : "unavailable");
 			}
-			if (MH_EnableHook(MH_ALL_HOOKS) != MH_OK) break;
+			// Enable only our own hooks (MH_ALL_HOOKS would also switch on hooks other modules created but have not finished setting up).
+			bool enabled = true;
+			for (int i = 0; i < createdCount && enabled; ++i) {
+				enabled = MH_EnableHook(created[i]) == MH_OK;
+				anyEnabled |= enabled;
+			}
+			if (!enabled) break;
 			ok = true;
 		} while (false);
+
+		if (!ok) {
+			// Unwind: disable and remove what was created so a retry (or the unload that follows) starts from nothing.
+			for (int i = 0; i < createdCount; ++i) { MH_DisableHook(created[i]); MH_RemoveHook(created[i]); }
+			if (anyEnabled) {   // a thread may be inside a detour that was live for a moment: let it leave before the trampolines go away
+				for (int waited = 0; g_inFlight.load() > 0 && waited < 250; ++waited) Sleep(2);
+			}
+			oPresent = nullptr; oResize = nullptr; oExec = nullptr; originalComposite = nullptr;
+		}
 
 		if (sc1) sc1->Release();
 		if (fac) fac->Release();
 		if (q) q->Release();
 		if (dev) dev->Release();
-		DestroyWindow(hwnd);
+		if (hwnd) DestroyWindow(hwnd);
 		UnregisterClassW(wc.lpszClassName, wc.hInstance);
 		Log("overlay: hooks %s", ok ? "installed" : "FAILED");
 		return ok;

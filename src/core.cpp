@@ -13,38 +13,68 @@
 
 namespace rs
 {
+	namespace
+	{
+		bool g_started = false;
+
+		// true once no thread is inside a detour (checked twice, a little apart, to cover a thread that is just entering)
+		bool WaitQuiet(DWORD timeoutMs)
+		{
+			const DWORD t0 = GetTickCount();
+			int quietChecks = 0;
+			while (GetTickCount() - t0 < timeoutMs) {
+				if (g_inFlight.load(std::memory_order_acquire) == 0) { if (++quietChecks >= 3) return true; }
+				else quietChecks = 0;
+				Sleep(15);
+			}
+			return false;
+		}
+
+		// Takes every hook out. MinHook suspends the other threads while it patches, so none is left half-way through a patched entry.
+		// MH_Uninitialize also frees the trampolines, so it only runs once no thread is inside a detour.
+		bool UnwindHooks()
+		{
+			g_stopping = true;
+			MenuUiStop();   // same order as CoreStop: the menu code stops reporting a live button before its hooks go
+			MH_DisableHook(MH_ALL_HOOKS);
+			if (!WaitQuiet(3000)) return false;
+			MH_Uninitialize();
+			return true;
+		}
+	}
+
+	bool CoreStop(HandOff* out);
+
 	bool CoreStart(const void* sfse, bool registerTask, const HandOff* in)
 	{
 		g_stopping = false;
+		g_started = true;
 		InitWithSFSE(sfse, registerTask);
-		InstallOverlay();
-		InstallSurfaceMapHook();
+		if (in) DepthAdopt(in);   // before any hook can run, so a tracked texture is never missed or double counted
+		const bool overlay = InstallOverlay();
+		InstallSurfaceMapHook();   // optional features: each switches itself off and logs when the game version does not support it
 		InstallDepthTracking();
 		InstallMenuUi();
-		if (in) DepthAdopt(in);
-		return true;
-	}
+		if (overlay) return true;
 
-	void CoreTick() { ResourcesTick(); }
-
-	// true once no thread is inside a detour (checked twice, a little apart, to cover a thread that is just entering)
-	static bool WaitQuiet(DWORD timeoutMs)
-	{
-		const DWORD t0 = GetTickCount();
-		int quietChecks = 0;
-		while (GetTickCount() - t0 < timeoutMs) {
-			if (g_inFlight.load(std::memory_order_acquire) == 0) { if (++quietChecks >= 3) return true; }
-			else quietChecks = 0;
-			Sleep(15);
+		Log("core: the overlay hooks could not be installed, unwinding");
+		if (!registerTask) {
+			HandOff h;
+			if (CoreStop(&h)) ReleaseHandOff(h);   // the references adopted above are released with the core; a retained core keeps them
+		} else if (!UnwindHooks()) {
+			Log("core: a thread is still inside the plugin after 3 s, hooks stay disabled");
 		}
 		return false;
 	}
 
+	void CoreTick() { ResourcesTick(); }
+
 	bool CoreStop(HandOff* out)
 	{
+		if (!g_started) { if (out) *out = HandOff{}; return true; }
 		g_stopping = true;
 		MenuUiStop();
-		MH_DisableHook(MH_ALL_HOOKS);   // MinHook suspends the other threads while it patches, so none is left half-way through a patched entry
+		MH_DisableHook(MH_ALL_HOOKS);
 		if (!WaitQuiet(3000)) {
 			Log("hot reload: a thread is still inside the plugin after 3 s, keeping this copy loaded");
 			return false;
@@ -58,8 +88,10 @@ namespace rs
 			return false;
 		}
 		MH_Uninitialize();
-		if (out) *out = h;
+		g_started = false;
 		Log("hot reload: core stopped cleanly");
+		if (out) *out = h; else ReleaseHandOff(h);
+		LogClose();   // reopened by the next Log call (a new core, or none if the module is about to be unloaded)
 		return true;
 	}
 }

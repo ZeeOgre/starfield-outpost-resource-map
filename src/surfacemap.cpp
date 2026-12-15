@@ -5,6 +5,7 @@
 #include "log.h"
 #include "addr.h"
 #include "offsets.h"
+#include "saferead.h"
 #include "menuui.h"
 #include "inflight.h"
 #include "MinHook.h"
@@ -37,11 +38,11 @@ namespace rs
 			if (CoordinateSamplingNeeded()) LogSurfaceMapMarkers(self);
 		}
 
-		template <class T>
-		bool RdF(std::uintptr_t a, T& out)
+		// The Surface Map state object while its update ran within the last ~150 ms, else null (map closed).
+		void* LiveState()
 		{
-			__try { std::memcpy(&out, reinterpret_cast<const void*>(a), sizeof(T)); return true; }
-			__except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+			void* self = g_state.load(std::memory_order_relaxed);
+			return self && GetTickCount() - g_stateTick.load(std::memory_order_relaxed) <= 150 ? self : nullptr;
 		}
 	}
 
@@ -60,9 +61,9 @@ namespace rs
 		const char* how = "";
 		if (vt) {
 			int slot = -1;
-			for (int i = 0; i < 32; ++i) { std::uintptr_t f = 0; if (RdF(reinterpret_cast<std::uintptr_t>(vt + i), f) && byId && f == byId) { slot = i; break; } }
+			for (int i = 0; i < 32; ++i) { std::uintptr_t f = 0; if (rs::SafeRead(reinterpret_cast<std::uintptr_t>(vt + i), f) && byId && f == byId) { slot = i; break; } }
 			if (slot >= 0) { target = byId; how = "address library id, confirmed as a virtual method of the class"; }
-			else { RdF(reinterpret_cast<std::uintptr_t>(vt + kUpdateSlot), target); how = byId ? "virtual slot (id did not match the class - game layout changed?)" : "virtual slot (no library entry)"; }
+			else { rs::SafeRead(reinterpret_cast<std::uintptr_t>(vt + kUpdateSlot), target); how = byId ? "virtual slot (id did not match the class - game layout changed?)" : "virtual slot (no library entry)"; }
 		} else if (byId) {
 			target = byId; how = "address library id only (class not found by name)";
 		}
@@ -78,12 +79,12 @@ namespace rs
 		// from the controller's yaw/clamp routine: bounds = (centreCell -/+ K) * 100 -/+ margin
 		if (!g_boundsObj || !g_boundsK || !g_boundsMargin) return false;
 		std::uintptr_t g2 = 0;
-		if (!RdF(g_boundsObj, g2) || g2 < 0x10000) return false;
+		if (!rs::SafeRead(g_boundsObj, g2) || g2 < 0x10000) return false;
 		int cx = 0, cy = 0, K = 0;
 		float margin = 0;
-		if (!RdF(g2 + off::kSmBoundsCellX, cx) || !RdF(g2 + off::kSmBoundsCellY, cy)) return false;
-		if (cx == 0x7FFFFFFF || cy == 0x7FFFFFFF) { if (!RdF(g2 + off::kSmBoundsCellXAlt, cx) || !RdF(g2 + off::kSmBoundsCellYAlt, cy)) return false; }
-		if (!RdF(g_boundsK, K) || !RdF(g_boundsMargin, margin)) return false;
+		if (!rs::SafeRead(g2 + off::kSmBoundsCellX, cx) || !rs::SafeRead(g2 + off::kSmBoundsCellY, cy)) return false;
+		if (cx == 0x7FFFFFFF || cy == 0x7FFFFFFF) { if (!rs::SafeRead(g2 + off::kSmBoundsCellXAlt, cx) || !rs::SafeRead(g2 + off::kSmBoundsCellYAlt, cy)) return false; }
+		if (!rs::SafeRead(g_boundsK, K) || !rs::SafeRead(g_boundsMargin, margin)) return false;
 		if (K <= 0 || K > 2000 || !std::isfinite(margin)) return false;
 		b4[0] = static_cast<float>((cx - K) * 100) + margin;
 		b4[1] = static_cast<float>((cy - K) * 100) + margin;
@@ -94,17 +95,17 @@ namespace rs
 
 	bool SurfaceMapOpen()
 	{
-		return g_state.load(std::memory_order_relaxed) && GetTickCount() - g_stateTick.load(std::memory_order_relaxed) <= 150;
+		return LiveState() != nullptr;
 	}
 
 	bool GetSurfaceMapCamera(SMCamera& out)
 	{
-		void* self = g_state.load(std::memory_order_relaxed);
-		if (!self || GetTickCount() - g_stateTick.load(std::memory_order_relaxed) > 150) return false;
+		void* self = LiveState();
+		if (!self) return false;
 		std::uintptr_t p = 0;
-		if (!RdF(reinterpret_cast<std::uintptr_t>(self) + off::kSmParams, p) || p < 0x10000) return false;
+		if (!rs::SafeRead(reinterpret_cast<std::uintptr_t>(self) + off::kSmParams, p) || p < 0x10000) return false;
 		float v[3]{}, c[3]{}, d = 0;
-		if (!RdF(p + off::kSmTarget, v) || !RdF(p + off::kSmCameraPos, c) || !RdF(p + off::kSmDistance, d)) return false;
+		if (!rs::SafeRead(p + off::kSmTarget, v) || !rs::SafeRead(p + off::kSmCameraPos, c) || !rs::SafeRead(p + off::kSmDistance, d)) return false;
 		for (float x : { v[0], v[1], v[2], c[0], c[1], c[2], d }) if (!std::isfinite(x)) return false;
 		if (d < 1.f || d > 20000.f) return false;
 		out.tx = v[0]; out.ty = v[1]; out.tz = v[2];
@@ -113,7 +114,7 @@ namespace rs
 		out.hasProj = false;
 		std::uintptr_t camObj = 0;
 		float m[16]{};
-		if (RdF(p + off::kSmNiCamera, camObj) && camObj > 0x10000 && RdF(camObj + off::kNiCameraProj, m)) {
+		if (rs::SafeRead(p + off::kSmNiCamera, camObj) && camObj > 0x10000 && rs::SafeRead(camObj + off::kNiCameraProj, m)) {
 			bool fin = true;
 			for (float x : m) if (!std::isfinite(x)) fin = false;
 			const float n3 = std::sqrt(m[12] * m[12] + m[13] * m[13] + m[14] * m[14]);   // row 3 = view-space depth: unit forward vector
