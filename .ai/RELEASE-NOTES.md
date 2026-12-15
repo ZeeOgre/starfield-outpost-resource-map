@@ -57,6 +57,7 @@ later. For the first release there is nothing to compare with, so every feature 
 ```
 ---
 version: <a.b.c, the version being released>
+
 summary: <one plain sentence, at most 255 characters: what this version is about>
 ---
 ## What's new
@@ -66,7 +67,7 @@ summary: <one plain sentence, at most 255 characters: what this version is about
 ## Notes
 - ...
 ```
-* The two lines between the `---` markers are required. `summary` is used as the Nexus file description (Nexus allows 255 characters).
+* The two lines between the `---` markers are required, with one empty line between `version:` and `summary:` (as shown above). `summary` is used as the Nexus file description (Nexus allows 255 characters).
 * Use only the sections that have content, in this order: `What's new`, `Changes`, `Fixes`, `Notes`. At least one bullet in total.
 * `Notes` is for upgrade instructions and known problems; leave it out when there is nothing to say.
 * Reply with the file contents only. No code fence, no commentary, no tools.
