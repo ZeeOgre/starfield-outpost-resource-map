@@ -1,6 +1,7 @@
 #include "log.h"
 
 #include <cstdarg>
+#include <cstring>
 #include <shlobj.h>
 
 namespace rs
@@ -55,6 +56,41 @@ namespace rs
 		return path;
 	}
 
+#ifdef RS_DEV_BUILD
+	namespace
+	{
+		constexpr int kRing = 256;
+		char                 g_ring[kRing][kLogTailLine];
+		std::atomic<unsigned long long> g_ringSeq{ 0 };
+		SRWLOCK              g_ringLock = SRWLOCK_INIT;
+
+		void RingPush(const char* s, int len)
+		{
+			if (len > kLogTailLine - 1) len = kLogTailLine - 1;
+			AcquireSRWLockExclusive(&g_ringLock);
+			const unsigned long long seq = g_ringSeq.load(std::memory_order_relaxed);
+			char* slot = g_ring[seq % kRing];
+			memcpy(slot, s, len);
+			slot[len] = 0;
+			g_ringSeq.store(seq + 1, std::memory_order_release);
+			ReleaseSRWLockExclusive(&g_ringLock);
+		}
+	}
+
+	unsigned long long LogSeq() { return g_ringSeq.load(std::memory_order_acquire); }
+
+	int LogTail(char (*out)[kLogTailLine], int maxLines)
+	{
+		AcquireSRWLockShared(&g_ringLock);
+		const unsigned long long seq = g_ringSeq.load(std::memory_order_relaxed);
+		int n = static_cast<int>(seq < static_cast<unsigned long long>(kRing) ? seq : kRing);
+		if (n > maxLines) n = maxLines;
+		for (int i = 0; i < n; ++i) memcpy(out[i], g_ring[(seq - n + i) % kRing], kLogTailLine);
+		ReleaseSRWLockShared(&g_ringLock);
+		return n;
+	}
+#endif
+
 	void Log(const char* fmt, ...)
 	{
 		char buf[1100];
@@ -67,6 +103,9 @@ namespace rs
 		va_end(a);
 		if (m < 0) return;
 		n += (n + m < static_cast<int>(sizeof(buf)) - 1) ? m : static_cast<int>(sizeof(buf)) - 2 - n;
+#ifdef RS_DEV_BUILD
+		RingPush(buf, n);
+#endif
 		buf[n++] = '\n';
 
 		HANDLE h = g_file.load(std::memory_order_acquire);

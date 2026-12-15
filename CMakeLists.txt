@@ -56,6 +56,7 @@ if(HOT_RELOAD)
   set_target_properties(OutpostResourceMapDev PROPERTIES OUTPUT_NAME "OutpostResourceMap" PREFIX ""
     RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_BINARY_DIR}/dev" ARCHIVE_OUTPUT_DIRECTORY_RELEASE "${CMAKE_BINARY_DIR}/dev")
   set_target_properties(OutpostResourceMapCore PROPERTIES OUTPUT_NAME "OutpostResourceMapCore" PREFIX "")
+  target_compile_definitions(OutpostResourceMapCore PRIVATE RS_DEV_BUILD)   # developer-only extras (the in-game log window); never in the release plugin
   list(APPEND PLUGIN_TARGETS OutpostResourceMapCore OutpostResourceMapDev)
 endif()
 

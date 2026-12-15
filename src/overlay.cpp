@@ -303,6 +303,30 @@ namespace rs
 
 		std::atomic<int> g_featurePress[3]{};
 
+#ifdef RS_DEV_BUILD
+		// Developer build: F10 toggles a window with the newest log lines (see LogTail in log.h).
+		std::atomic<int> g_logKeyPress{ 0 };
+		bool             g_logWindowOn = false;
+
+		void DrawLogWindow()
+		{
+			if (g_logKeyPress.exchange(0) & 1) g_logWindowOn = !g_logWindowOn;   // an odd number of taps since the last frame flips it
+			if (!g_logWindowOn) return;
+			constexpr int kLines = 28;
+			static char               s_lines[kLines][kLogTailLine];
+			static int                s_count = 0;
+			static unsigned long long s_seq = ~0ull;
+			if (const unsigned long long seq = LogSeq(); seq != s_seq) { s_count = LogTail(s_lines, kLines); s_seq = seq; }   // copy only when a line was added
+			const ImVec2 screen = ImGui::GetIO().DisplaySize;
+			ImGui::SetNextWindowPos(ImVec2(8.f, screen.y - 8.f), ImGuiCond_Always, ImVec2(0.f, 1.f));
+			ImGui::SetNextWindowSize(ImVec2(screen.x * 0.55f, 0.f), ImGuiCond_Always);
+			ImGui::SetNextWindowBgAlpha(0.7f);
+			ImGui::Begin("Log (dev, F10)", nullptr, ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoNav);
+			for (int i = 0; i < s_count; ++i) ImGui::TextUnformatted(s_lines[i]);
+			ImGui::End();
+		}
+#endif
+
 		void InputThread()
 		{
 			const Keys& k = GetKeys();
@@ -310,9 +334,17 @@ namespace rs
 			bool prev[kPadActionCount] = {};
 			const int featureKeys[] = { k.coordinates, k.palette, k.biome };
 			bool featurePrev[3] = {};
+#ifdef RS_DEV_BUILD
+			bool logPrev = false;
+#endif
 			while (!g_inputStop.load()) {
 				Sleep(4);
 				const bool focused = g_hwnd && GetForegroundWindow() == g_hwnd;
+#ifdef RS_DEV_BUILD
+				const bool logDown = focused && (GetAsyncKeyState(VK_F10) & 0x8000) != 0;
+				if (logDown && !logPrev) g_logKeyPress.fetch_add(1);
+				logPrev = logDown;
+#endif
 				for (int i = 0; i < kPadActionCount; ++i) {
 					const int vk = keys[i];
 					const bool d = vk > 0 && vk <= 255 && focused && (GetAsyncKeyState(vk) & 0x8000) != 0;
@@ -1397,6 +1429,9 @@ namespace rs
 			ImGui_ImplWin32_NewFrame();
 			ImGui::NewFrame();
 			DrawUI();
+#ifdef RS_DEV_BUILD
+			DrawLogWindow();
+#endif
 			ImGui::Render();
 			if (trace) QueryPerformanceCounter(&drawn);
 

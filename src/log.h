@@ -23,6 +23,16 @@ namespace rs
 	// Closes this module's log handle (the next Log reopens it). Call when the module stops or unloads.
 	void LogClose();
 
+#ifdef RS_DEV_BUILD
+	// Developer build only: the newest log lines are also kept in memory so the overlay can show them (F10). The ring lives in this module, so a
+	// reloaded core shows the lines it logged itself.
+	constexpr int kLogTailLine = 240;
+	// Monotonic count of lines logged; changes whenever a line is added.
+	unsigned long long LogSeq();
+	// Copies up to maxLines of the newest lines, oldest first, into out. Returns how many were copied.
+	int LogTail(char (*out)[kLogTailLine], int maxLines);
+#endif
+
 	// Cheap gate for RS_LOG_THROTTLED: true at most once per `intervalMs` for the given per-call-site timestamp.
 	inline bool LogThrottleOpen(std::atomic<unsigned long>& last, unsigned long intervalMs)
 	{
