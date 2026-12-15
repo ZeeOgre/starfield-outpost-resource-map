@@ -43,10 +43,15 @@ The first time the game runs the mod creates its settings in [i]Documents\My Gam
 [*][b]One resource at a time[/b] - cycle through the resources to see only one on the maps.
 [/list]
 
+The default green ring follows the loaded outpost radius. Set a second radius in settings.ini to compare two areas. Resources found only beyond the smaller circle appear under Outer Radius. Terrain-following rings preserve horizontal distances. A yellow ring indicates a custom distance or a fallback when the live radius is unavailable.
+
 [b]Default keys[/b]
 [list]
 [*][b]F1[/b] - Outpost Resources panel on/off (while the Surface Map is open: hold it to switch the resource squares on the map on/off)
 [*][b]F2[/b] - Mini map on/off
+[*][b]F3[/b] - toggle biome tints and Surface Map swatches
+[*][b]F4[/b] - toggle estimated Surface Map latitude and longitude
+[*][b]F5[/b] - switch between game and plugin resource colors
 [*][b]Numpad - / +[/b] - mini map zoom out / in
 [*][b]Numpad .[/b] - show one resource at a time (press again to cycle)
 [/list]

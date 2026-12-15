@@ -16,6 +16,9 @@ F5          Switch native game/plugin resource colors
 Numpad -/+  Mini map zoom out/in
 Numpad .    Cycle individual resources
 
+Cycle Resources, Biomes and Lat/Lon use the existing bottom-right Surface Map controls.
+The information panel shows only the palette shortcut at its bottom. Remapped keys are honored.
+
 CONFIGURATION
 Active files are in Documents\My Games\Starfield\SFSE\OutpostResourceMap.
 controls.ini contains key bindings; settings.ini contains behavior and remembered visibility.
@@ -34,32 +37,43 @@ panel=0
 miniMap=0
 surfaceMap=1
 miniMapZoom=-1
-miniMapInnerRing=-1
-miniMapOuterRing=250
-overlayInnerRing=-1
-overlayOuterRing=250
+miniMapInnerRing=0
+miniMapOuterRing=-1
+overlayInnerRing=0
+overlayOuterRing=-1
 VerboseLogs=0
-UseGameResourceColors=0
+UseGameResourceColors=1
 biomeOverlay=0
 mapCoordinates=0
 coordinateFormat=radians
 
 RINGS
-Positive finite radii are metres. Inner -1 uses the verified vanilla 150m baseline.
-Outer -1 reads the loaded OutpostBeaconActivator base record's OutpostBuildAreaRadius, including
-loaded overrides, without placing an outpost. Failure uses 250m and yellow. Any radius matching
-a successful read is green; other radii are yellow. Green wins on overlap. This reads the base
-record, not placed-reference modifiers; curve properties are unsupported. WRBR is not used.
-Both rings surround the player on the mini map and cursor-ground point (or map center) on the
-Surface Map. Surface Map rings and center marker share one flat map-target plane.
-The resource panel/scan remains 150m. With miniMapZoom=-1 or the key omitted, the minimap half-width is the resolved outer minimap ring plus 100m, capped at 600m. The default 250m ring gives a 350m half-width (700m across). A saved numeric zoom takes precedence. Invalid values retain defaults or the previous valid value.
+New installs use one green ring at the loaded outpost radius on each map. Existing INI values take precedence.
+For either ring, use 0 to hide it, -1 for the live radius, or a positive distance in metres.
+The plugin reads OutpostBuildAreaRadius (0x63FC5) from OutpostBeaconActivator (0x2C60E9), including loaded overrides.
+A matching radius is green. Other radii are yellow. If the read fails, automatic rings use 250 m in yellow.
+This reads the base record only. Placed-beacon modifiers and curve-backed values are unsupported.
+
+For example, set overlayInnerRing=150 and overlayOuterRing=400 for two Surface Map rings.
+The player panel follows the mini map settings. Build at the + follows the selected Surface Map point.
+Each report uses the smaller disk first. A resource found in both zones appears once, with its inner coverage.
+Only resources found exclusively between the circles appear below the Outer Radius divider.
+Percentages use the sampled part of each zone separately. A partial scan may change these results.
+Equal radii count once. Two zeros hide both rings and disable the corresponding area report.
+The scanner estimates coverage at sample points. Very large radii use wider spacing to bound work.
+The Surface Map uses the fine resource grid where available and the coarse grid elsewhere.
+
+The mini map is centered on the player. With miniMapZoom=-1 its half-width follows the largest enabled
+radius plus 100 m, capped at 600 m. A saved numeric zoom takes precedence.
+Surface Map rings follow validated terrain at a fixed horizontal distance from the cursor or map center.
+Short gaps are interpolated. With insufficient data, the whole affected ring stays flat.
 
 COLORS AND BIOMES
-UseGameResourceColors=0 keeps the plugin palette; 1 uses loaded native resource colors with
-per-resource fallback. F5 changes the palette without rescanning.
+UseGameResourceColors=1 (default) uses loaded native resource colors with
+per-resource fallback. Set 0 for the plugin palette. F5 switches without rescanning.
 F3 enables native biome tints at approximately 25% opacity beneath resources. Black main colors
 use Surface Color 1; collisions try Rock Tint. Unknown squares stay untinted. The player biome
-name appears below the mini map and near the bottom of the Surface Map. Membership is cached
+name appears below the mini map and in the upper-right Surface Map panel with visible biome swatches when enabled. Membership is cached
 on the native 100m grid across map reopen/pan/zoom and sublocation movement, then invalidated
 on planet/loading/coordinate-origin changes.
 
@@ -81,6 +95,10 @@ LOGGING AND DEPTH CAPTURE
 VerboseLogs=0 is the default, also when absent. VerboseLogs=1 enables detailed depth, redraw,
 scanner, color, biome, POI and coordinate diagnostics after restart. Essential startup/resize,
 accepted depth sources and errors remain logged in Documents\My Games\Starfield\SFSE\Logs\OutpostResourceMap.log.
+Both logging settings use the same rendering and calibration rules. The native terrain pass
+ran at 5120x1440 SDR with logging on and off. Compatible RGBA8 outputs
+draw beneath the native interface. If the native pass is unavailable, fallback drawing at Present
+can overlap POIs. Coarse squares appear first. Finer detail and cached geometry follow as scanning settles.
 Capture uses observed texture dimensions, excludes retired resource batches and tries untried
 candidates before cooldown retries. Fullscreen 5120x1440 and nonstandard windowed captures were
 observed working; preset support is not a guarantee for every mode. 6K/8K remain unverified.

@@ -91,7 +91,17 @@ namespace rs
 		using Microsoft::WRL::ComPtr;
 		ComPtr<ID3D12RootSignature> terrainRoot;
 		ComPtr<ID3D12PipelineState> terrainPipeline;
-		std::atomic<bool> terrainFailed{ false }, terrainDrawn{ false };
+		std::atomic<bool> terrainFailed{ false };
+		// A reservation is valid for one Present interval. Lifecycle changes retire old acknowledgements.
+		std::atomic<UINT64> terrainFrame{ 1 }, terrainDrawn{ 0 };
+		UINT outputWidth = 0, outputHeight = 0;
+		bool compatibleOutput = false;
+		void CheckOutput(const D3D12_RESOURCE_DESC& bb)
+		{
+			outputWidth = static_cast<UINT>(bb.Width);
+			outputHeight = bb.Height;
+			compatibleOutput = bb.Format == DXGI_FORMAT_R8G8B8A8_UNORM && bb.SampleDesc.Count == 1 && bb.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+		}
 
 		// Present publishes an immutable upload. A recorded list may not have reached
 		// ExecuteCommandLists yet, so a Present fence alone cannot retire that upload.
@@ -100,7 +110,7 @@ namespace rs
 			ComPtr<ID3D12Fence> fence;
 			ComPtr<ID3D12CommandQueue> queue;
 			UINT64 value = 0;
-			UINT count = 0;
+			UINT count = 0, width = 0, height = 0;
 			bool preUI = false;
 			int generation = -1;
 			bool busy = false;
@@ -174,7 +184,7 @@ namespace rs
 			std::lock_guard guard(terrainMutex);
 			terrainCurrent = nullptr;
 			terrainPublished = false;
-			terrainDrawn = false;
+			++terrainFrame;
 		}
 
 		// Present is the only writer. Unpublish before choosing a slot. The native
@@ -223,17 +233,19 @@ namespace rs
 			batch->count = static_cast<UINT>(quads.size());
 			batch->generation = generation;
 			batch->preUI = preUI;
+			batch->width = outputWidth; batch->height = outputHeight;
 			std::lock_guard guard(terrainMutex);
 			terrainCurrent = batch;
 			terrainPublished = true;
 			return true;
 		}
 
-		TerrainBatch* ReserveTerrain(ID3D12CommandList* list, bool preUI)
+		TerrainBatch* ReserveTerrain(ID3D12CommandList* list, bool preUI, UINT w = 0, UINT h = 0, UINT64 frame = 0)
 		{
 			std::lock_guard guard(terrainMutex);
 			auto* batch = terrainCurrent;
 			if (!batch || batch->preUI != preUI || batch->generation != MapGeneration() || batch->busy) return nullptr;
+			if (preUI && (batch->width != w || batch->height != h || frame != terrainFrame || terrainDrawn == frame)) return nullptr;
 			batch->busy = true;
 			batch->recording = list;
 			++terrainPending;
@@ -289,7 +301,8 @@ namespace rs
 
 		void DrawCompositeTerrain(void* graph, void* pass)
 		{
-			if (terrainFailed.load()) return;
+			if (terrainFailed.load() || !terrainPublished.load()) return;
+			const auto frame = terrainFrame.load();
 			__try {
 				auto* args = static_cast<void**>(pass);
 				auto* desc = static_cast<unsigned char*>(args[0]);
@@ -300,7 +313,7 @@ namespace rs
 				if (!output) return;
 				const UINT w = *reinterpret_cast<const UINT*>(output + 0x14);
 				const UINT h = *reinterpret_cast<const UINT*>(output + 0x18);
-				if (w != 5120 || h != 1440) return; // target confirmed by the local trace
+				if (!w || !h || !findPassResource(args[1], entries)) return; // require the native movie input too
 				const auto* rtv = *reinterpret_cast<const D3D12_CPU_DESCRIPTOR_HANDLE* const*>(output + 8);
 				using GraphContextFn = const unsigned char* (*)(void*);
 				const auto context = reinterpret_cast<GraphContextFn>(addr::Resolve(addr::RenderGraphContext));
@@ -309,16 +322,16 @@ namespace rs
 				if (!data) return;
 				auto* list = *reinterpret_cast<ID3D12GraphicsCommandList* const*>(data + 0x60);
 				if (!list || list->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) return;
-				const auto* batch = ReserveTerrain(list, true);
+				const auto* batch = ReserveTerrain(list, true, w, h, frame);
 				if (!batch) return;
 				list->OMSetRenderTargets(1, rtv, FALSE, nullptr);
 				RecordTerrain(list, *batch, w, h);
-				terrainDrawn = true;
+				terrainDrawn = frame;
 				static std::atomic<bool> logged{ false };
 				if (!logged.exchange(true)) Log("surface composite: recorded pre-UI terrain (%u quads, 1 draw)", batch->count);
 			} __except (EXCEPTION_EXECUTE_HANDLER) {
 				terrainFailed = true;
-				terrainDrawn = false;
+				terrainDrawn = 0;
 				Log("surface composite: terrain draw disabled after a fault");
 			}
 		}
@@ -326,8 +339,8 @@ namespace rs
 		void HookComposite(void* renderer, void* graph, void* pass)
 		{
 			InFlight inflight;
-			if (!g_stopping && VerboseLogsEnabled() && OverlaySurfaceOn() && SurfaceMapOpen()) {
-				TraceComposite(pass);
+			if (!g_stopping && OverlaySurfaceOn() && SurfaceMapOpen()) {
+				if (VerboseLogsEnabled()) TraceComposite(pass);
 				DrawCompositeTerrain(graph, pass);
 			}
 			originalComposite(renderer, graph, pass);
@@ -372,9 +385,9 @@ namespace rs
 
 		// ---- settings: which views are open, remembered in Documents\My Games\Starfield\SFSE\OutpostResourceMap\settings.ini
 		// so they come back after a restart and after a hot reload. Written only when something changed; a missing or damaged file means defaults.
-		struct Settings { bool panel = false, mini = false, surface = true; float zoom = -1.f; float miniInner = -1.f, miniOuter = 250.f, overlayInner = -1.f, overlayOuter = 250.f; bool verbose = false, gameColors = false, mapCoordinates = false, coordinateDMS = false, biome = false; };
+		struct Settings { bool panel = false, mini = false, surface = true; float zoom = -1.f; float miniInner = 0.f, miniOuter = -1.f, overlayInner = 0.f, overlayOuter = -1.f; bool verbose = false, gameColors = true, mapCoordinates = false, coordinateDMS = false, biome = false; };
 		Settings g_savedSettings;
-		float g_miniInner = -1.f, g_miniOuter = 250.f, g_overlayInner = -1.f, g_overlayOuter = 250.f;
+		float g_miniInner = 0.f, g_miniOuter = -1.f, g_overlayInner = 0.f, g_overlayOuter = -1.f;
 		Settings CurrentSettings() { return { g_panelOn, g_miniVisible, g_smEnabled, g_zoomMini, g_miniInner, g_miniOuter, g_overlayInner, g_overlayOuter, VerboseLogsEnabled(), UseGameResourceColors(), g_mapCoordinates, g_coordinateDMS, BiomeOverlayEnabled() }; }
 		std::filesystem::path SettingsPath() { return DataDir() / L"settings.ini"; }
 
@@ -390,13 +403,21 @@ namespace rs
 			return true;
 		}
 		BeaconRadius g_beaconRadius;
-		float RingRadius(float configured, bool outer)
+		float RingRadius(float configured)
 		{
-			return configured == -1.f ? (outer ? g_beaconRadius.metres : kOutpostBeaconBuildRadius) : configured;
+			return configured == -1.f ? g_beaconRadius.metres : configured;
+		}
+		RingRange ResolveRings(float a, float b)
+		{
+			a = RingRadius(a); b = RingRadius(b);
+			if (b < a) std::swap(a, b);
+			if (a == 0 || a == b) return { b, 0 };
+			return { a, b };
 		}
 		float MiniMapHalfWidth()
 		{
-			return g_zoomMini == -1.f ? std::clamp(RingRadius(g_miniOuter, true) + 100.f, 60.f, 600.f) : g_zoomMini;
+			const float r = ResolveRings(g_miniInner, g_miniOuter).Extent();
+			return g_zoomMini == -1.f ? std::clamp((r > 0 ? r : g_beaconRadius.metres) + 100.f, 60.f, 600.f) : g_zoomMini;
 		}
 		bool MatchesBeacon(float radius)
 		{
@@ -416,17 +437,18 @@ namespace rs
 				|| settings.miniInner != previous.miniInner || settings.miniOuter != previous.miniOuter
 				|| settings.overlayInner != previous.overlayInner || settings.overlayOuter != previous.overlayOuter) {
 				g_beaconRadius = current;
-				auto logRing = [&](const char* name, float configured, bool outer) {
-					const float radius = RingRadius(configured, outer);
-					const char* source = configured != -1.f ? "configured" : !outer ? "vanilla-baseline"
+				SetPanelRings(ResolveRings(g_miniInner, g_miniOuter));
+				auto logRing = [&](const char* name, float configured) {
+					const float radius = RingRadius(configured);
+					const char* source = configured == 0 ? "disabled" : configured != -1.f ? "configured"
 						: current.live ? "live-beacon-base-record" : "fallback-read-unavailable";
 					Log("rings: %s configured=%g resolved=%gm source=%s color=%s", name, configured, radius, source,
 						MatchesBeacon(radius) ? "green" : "yellow");
 				};
-				logRing("miniMapInnerRing", settings.miniInner, false);
-				logRing("miniMapOuterRing", settings.miniOuter, true);
-				logRing("overlayInnerRing", settings.overlayInner, false);
-				logRing("overlayOuterRing", settings.overlayOuter, true);
+				logRing("miniMapInnerRing", settings.miniInner);
+				logRing("miniMapOuterRing", settings.miniOuter);
+				logRing("overlayInnerRing", settings.overlayInner);
+				logRing("overlayOuterRing", settings.overlayOuter);
 				previous = settings; logged = true;
 			}
 		}
@@ -446,7 +468,7 @@ namespace rs
 		{
 			std::error_code settingsError;
 			const bool missing = !std::filesystem::exists(SettingsPath(), settingsError) && !settingsError;
-			SetUseGameResourceColors(false);
+			SetUseGameResourceColors(true);
 			SetBiomeOverlay(false);
 			SetVerboseLogs(false); // Missing/invalid VerboseLogs always defaults to off.
 			std::ifstream f(SettingsPath());
@@ -469,7 +491,7 @@ namespace rs
 					float* radius = key == "miniMapInnerRing" ? &g_miniInner : key == "miniMapOuterRing" ? &g_miniOuter
 						: key == "overlayInnerRing" ? &g_overlayInner : key == "overlayOuterRing" ? &g_overlayOuter : nullptr;
 					float r;
-					if (radius && ParseSettingNumber(val, r) && (r == -1.f || r > 0.f)) *radius = r;
+					if (radius && ParseSettingNumber(val, r) && (r == -1.f || (r >= 0.f && r <= 1e7f))) *radius = r;
 				}
 			}
 			SetCoordinateDisplayEnabled(g_mapCoordinates);
@@ -599,6 +621,7 @@ namespace rs
 			if (g_hwnd) GetClientRect(g_hwnd, &client);
 			{
 				const D3D12_RESOURCE_DESC bb = g_frames[0].backbuf->GetDesc();
+				CheckOutput(bb);
 				Log("overlay: startup probe %s; swapchain %ux%u, backbuffer %llux%u, client %ldx%ld", ResolutionProbeLabel(desc.BufferDesc.Width, desc.BufferDesc.Height), desc.BufferDesc.Width, desc.BufferDesc.Height,
 					static_cast<unsigned long long>(bb.Width), bb.Height, client.right - client.left, client.bottom - client.top);
 			}
@@ -675,18 +698,6 @@ namespace rs
 			return s;
 		}
 
-		std::string SurfaceHint(bool biome)
-		{
-			const Keys& k = GetKeys();
-			std::string s = "Surface map resources ON";
-			if (k.panel > 0) s += "   " + KeyName(k.panel) + " off";
-			if (k.cycle > 0) s += "   " + KeyName(k.cycle) + " to cycle resources";
-			if (k.coordinates > 0) s += "   " + KeyName(k.coordinates) + " lat/lon";
-			if (k.biome > 0) s += "   " + KeyName(k.biome) + (biome ? " biome ON" : " biome OFF");
-			if (k.palette > 0) s += "   " + KeyName(k.palette) + " colors";
-			return s;
-		}
-
 		void DrawMiniMap();
 
 		void DrawSurfaceMapOverlay(const SMCamera& cam);
@@ -744,7 +755,7 @@ namespace rs
 			{
 				const bool smOpen = SurfaceMapOpen();
 				SMCamera cam;
-				const bool cameraOK = smOpen && (g_smEnabled || VerboseLogsEnabled()) && GetSurfaceMapCamera(cam);
+				const bool cameraOK = smOpen && g_smEnabled && GetSurfaceMapCamera(cam);
 				g_smActive = g_smEnabled && smOpen && cameraOK;
 				if (!g_smActive) DepthClose();
 				static int lastState = -1;
@@ -766,11 +777,18 @@ namespace rs
 				ImGui::PushStyleColor(ImGuiCol_TitleBgActive, ImGui::GetStyleColorVec4(ImGuiCol_TitleBg));
 				ImGui::Begin("Outpost Resources", nullptr,
 					ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoSavedSettings);
-				if (!g_snap.valid) {
+				const auto panel = ResolveRings(g_miniInner, g_miniOuter);
+				if (!panel.primary) ImGui::TextUnformatted("Area rings disabled");
+				else if (g_snap.valid && g_snap.rings != panel) ImGui::TextUnformatted("Scanning...");
+				else if (!g_snap.valid) {
 					ImGui::TextUnformatted(g_snap.status.c_str());
 				} else {
 					if (g_snap.lines.empty()) ImGui::TextUnformatted("No resources within this radius");
-					for (auto& l : g_snap.lines) ImGui::Text("%-20s %-20s %3.0f%%", l.name.c_str(), l.rarity.c_str(), l.richness * 100.f);
+					bool outer = false;
+					for (const auto& l : g_snap.lines) {
+						if (l.outerOnly && !outer) { ImGui::TextDisabled("----- Outer Radius -----"); outer = true; }
+						ImGui::Text("%-20s %-20s %3.0f%%", l.name.c_str(), l.rarity.c_str(), l.richness * 100.f);
+					}
 				}
 				ImGui::End();
 				ImGui::PopStyleColor();
@@ -798,7 +816,7 @@ namespace rs
 			const float half = MiniMapHalfWidth();
 			const float S = 300.f;
 			static MapView mv;
-			GetMapView(mv, half * 1.45f, 0.f, 0.f, S * 1.45f);   // request the corners too: the rotated square needs a larger area
+			GetMapView(mv, half * 1.45f, 0.f, 0.f, S * 1.45f, nullptr, true, false, true);   // request the corners too: the rotated square needs a larger area
 			if (!mv.valid) return;   // no planet surface loaded (main menu, space, loading): draw nothing
 			ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x - 24.f, 140.f), ImGuiCond_Always, ImVec2(1.f, 0.f));
 			ImGui::SetNextWindowBgAlpha(0.65f);
@@ -821,21 +839,59 @@ namespace rs
 			const float sn = std::sin(s_heading), cs = std::cos(s_heading);
 			// world offset (east dx, north dy) -> screen, with the facing direction up
 			auto toScreen = [&](float dx, float dy) { return ImVec2(c.x + (dx * cs - dy * sn) * ppm, c.y - (dx * sn + dy * cs) * ppm); };
-			for (const auto& cell : mv.biomeCells) {
-				dl->AddQuadFilled(toScreen(cell.x, cell.y), toScreen(cell.x + cell.size, cell.y), toScreen(cell.x + cell.size, cell.y + cell.size), toScreen(cell.x, cell.y + cell.size), cell.color);
+			// Cache both membership and rotation. Keep ImGui's original anti-aliased fill.
+			static std::vector<SmQuad> projected;
+			static unsigned long long version = 0;
+			static float heading = NAN;
+			static ImVec2 center;
+			const bool changed = version != mv.cellVersion || heading != s_heading || center.x != c.x || center.y != c.y;
+			if (changed) {
+				projected.clear();
+				projected.reserve(mv.biomeCells.size() + mv.cells.size());
+				auto project = [&](const MapCellOut& cell, float size) {
+					projected.push_back({ { toScreen(cell.x, cell.y), toScreen(cell.x + size, cell.y),
+						toScreen(cell.x + size, cell.y + size), toScreen(cell.x, cell.y + size) },
+						cell.color == 1 ? IM_COL32(34, 38, 46, 255) : cell.color });
+				};
+				for (const auto& cell : mv.biomeCells) project(cell, cell.size);
+				for (const auto& cell : mv.cells) project(cell, cell.size + 0.6f / ppm);
+				version = mv.cellVersion; heading = s_heading; center = c;
 			}
-			for (auto& cell : mv.cells) {
-				const float s = cell.size + 0.6f / ppm;
-				dl->AddQuadFilled(toScreen(cell.x, cell.y), toScreen(cell.x + s, cell.y), toScreen(cell.x + s, cell.y + s), toScreen(cell.x, cell.y + s),
-					cell.color == 1 ? IM_COL32(34, 38, 46, 255) : cell.color);
+			// Reuse ImGui's actual anti-aliased mesh for a stationary mini map. Its indices
+			// are relative to the current command, which can start at a new vertex offset.
+			static std::vector<ImDrawVert> vertices;
+			static std::vector<ImDrawIdx> indices;
+			static ImDrawListFlags flags{};
+			if (changed || flags != dl->Flags) {
+				vertices.clear(); indices.clear(); flags = dl->Flags;
+			}
+			if (!vertices.empty() && (sizeof(ImDrawIdx) > 2 || dl->_VtxCurrentIdx + vertices.size() < 65536 ||
+				(dl->Flags & ImDrawListFlags_AllowVtxOffset))) {
+				dl->PrimReserve(static_cast<int>(indices.size()), static_cast<int>(vertices.size()));
+				const unsigned base = dl->_VtxCurrentIdx;
+				for (auto i : indices) dl->PrimWriteIdx(static_cast<ImDrawIdx>(base + i));
+				for (const auto& v : vertices) dl->PrimWriteVtx(v.pos, v.uv, v.col);
+			} else {
+				const int v0 = dl->VtxBuffer.Size, i0 = dl->IdxBuffer.Size;
+				const unsigned base = dl->_VtxCurrentIdx;
+				for (const auto& q : projected) dl->AddQuadFilled(q.p[0], q.p[1], q.p[2], q.p[3], q.col);
+				const unsigned count = dl->VtxBuffer.Size - v0;
+				// A split command has multiple index bases. Leave that case to ImGui.
+				if (count && count < 65536 && dl->_VtxCurrentIdx == base + count && vertices.empty()) {
+					vertices.assign(dl->VtxBuffer.Data + v0, dl->VtxBuffer.Data + dl->VtxBuffer.Size);
+					indices.reserve(dl->IdxBuffer.Size - i0);
+					for (int i = i0; i < dl->IdxBuffer.Size; ++i)
+						indices.push_back(static_cast<ImDrawIdx>(dl->IdxBuffer[i] - base));
+				}
 			}
 			// Configured display radii, centred on the player.
 			{
-				const float rings[] = { RingRadius(g_miniInner, false), RingRadius(g_miniOuter, true) };
+				const auto range = ResolveRings(g_miniInner, g_miniOuter);
+				const float rings[] = { range.primary, range.outer };
 				for (int pass = 0; pass < 2; ++pass) {
 					const int i = MatchesBeacon(rings[0]) ? 1 - pass : pass; // green last when coincident
 					const float r = rings[i], rp = r * ppm;
-					if (!std::isfinite(rp) || rp > S * 1.5f) continue; // wholly outside the clipped mini map
+					if (r <= 0 || !std::isfinite(rp) || rp > S * 1.5f) continue; // wholly outside the clipped mini map
 					const ImU32 color = RingColor(r, 220);
 					dl->AddCircle(c, rp, color, 64, i == 0 ? 2.f : 1.5f);
 					char t[24]; FmtDist(t, sizeof(t), r);
@@ -916,6 +972,7 @@ namespace rs
 			{
 				if (radius == r) return;
 				radius = r;
+				if (r <= 0) { count = 0; terrain = false; return; }
 				// Round up to a multiple of eight, with roughly one vertex per grid cell.
 				constexpr float tau = 6.283185307f;
 				count = 8 * static_cast<int>(std::clamp(std::ceil(tau * r / 64.f), 9.f, limit / 8.f));
@@ -1086,6 +1143,7 @@ namespace rs
 				int generation = -1;
 				float tx = 0, ty = 0, tz = 0, dist = 0, W = 0, H = 0, proj[16] = {}, bounds[4] = {};
 				long long rev = 0;
+				unsigned gridRevision = 0;
 				std::weak_ptr<const DepthView> depth;
 				DWORD built = 0;
 			} s_key;
@@ -1102,11 +1160,21 @@ namespace rs
 			const bool camSame = s_key.valid && s_key.generation == mapGeneration && s_key.tx == cam.tx && s_key.ty == cam.ty && s_key.tz == cam.tz && s_key.dist == cam.dist && s_key.W == W && s_key.H == H
 				&& std::memcmp(s_key.proj, cam.proj, sizeof(s_key.proj)) == 0;
 			// a new depth capture only matters while something moves; for a still map it is applied at most once a second (late-loading terrain)
+			const unsigned gridRevision = TerrainRevision();
 			const bool differentDepth = depth.owner_before(s_key.depth) || s_key.depth.owner_before(depth);
 			const bool depthChanged = differentDepth && (!depth || !s_key.hadDepth || tickNow - s_key.built > 1000);
-			const bool refreshCells = !camSame || rev != s_key.rev || s_key.coarse != s_coarseView
+			static MapView mv;
+			const float requestedHalf = std::ceil(half / 128.f) * 128.f + 128.f;
+			auto stride = [](float scale, float size) { return std::max(1.f, std::ceil(2.2f / (scale * size))); };
+			const float cachedScale = mv.half ? mv.pixels / (2.f * mv.half) : ppm;
+			const bool refreshCells = !s_key.valid || s_key.generation != mapGeneration || rev != s_key.rev || s_key.coarse != s_coarseView
+				|| std::max(std::fabs(cam.tx - mv.centerX), std::fabs(cam.ty - mv.centerY)) + half > mv.half
+				|| mv.half > requestedHalf + 256.f || stride(ppm, 32.f) != stride(cachedScale, 32.f)
+				|| (!s_coarseView && stride(ppm, 8.f) != stride(cachedScale, 8.f))
 				|| haveBounds != s_key.bounded || (haveBounds && std::memcmp(bnd, s_key.bounds, sizeof(bnd)) != 0);
-			const bool rebuild = refreshCells || depthChanged;
+			const bool heightsChanged = !(gridRevision & 1u) && gridRevision != s_key.gridRevision
+				&& (!s_key.gridRevision || tickNow - s_key.built >= 1000);
+			const bool rebuild = !camSame || refreshCells || depthChanged || heightsChanged;
 			// Aggregate causes: these can overlap in a frame. Never log each redraw.
 			static DWORD reportAt = 0;
 			static unsigned frames = 0, builds = 0, cameras = 0, revisions = 0, depths = 0, sizes = 0;
@@ -1127,7 +1195,7 @@ namespace rs
 			}
 			++frames;
 			cellRefreshes += refreshCells;
-			if (rebuild) { ++builds; cameras += !camSame; revisions += rev != s_key.rev; depths += depthChanged; sizes += W != s_key.W || H != s_key.H; }
+			if (rebuild) { ++builds; cameras += !camSame; revisions += rev != s_key.rev; depths += depthChanged || heightsChanged; sizes += W != s_key.W || H != s_key.H; }
 			if (!reportAt) reportAt = tickNow;
 			if (tickNow - reportAt >= 5000) {
 				RS_VERBOSE_LOG("surface redraw summary: interval=%lums frames=%u rebuilds=%u cameraOrProjection=%u resourceRevision=%u depthUpdate=%u outputSize=%u actual=%.0fx%.0f rev=%lld quads=%zu cellRefreshes=%u", tickNow - reportAt, frames, builds, cameras, revisions, depths, sizes, W, H, rev, s_quads.size(), cellRefreshes);
@@ -1139,8 +1207,8 @@ namespace rs
 
 			} // optional redraw accounting
 
-			static MapView mv;
-			GetMapView(mv, half, cam.tx - pp[0], cam.ty - pp[1], ppm * 2.f * half, haveBounds ? bnd : nullptr, refreshCells, s_coarseView);
+			GetMapView(mv, requestedHalf, cam.tx - pp[0], cam.ty - pp[1], ppm * 2.f * requestedHalf, haveBounds ? bnd : nullptr, refreshCells, s_coarseView);
+			if (mapGeneration != MapGeneration()) { s_key.valid = false; return; }
 			if (!mv.valid) {
 				s_key.valid = false;
 				mv.legend.clear();
@@ -1156,53 +1224,60 @@ namespace rs
 				if (refreshCells) {
 					// Draw cached biome coverage underneath the resource quads; same terrain/visibility path.
 					mv.cells.insert(mv.cells.begin(), mv.biomeCells.begin(), mv.biomeCells.end());
-					// Neighbouring squares of one color in the same row are joined into one wider quad (up to 8 cells, ends at their own heights) while the squares are only a few pixels wide;
-					// zoomed in they stay separate, so every square follows the terrain. GetMapView emits cells row by row inside each chunk, so no sorting is needed.
-					// cheap cull first: project each square at the target's height; the terrain can move it on screen by a limited amount, so only clearly off-screen ones go
-					mv.cells.erase(std::remove_if(mv.cells.begin(), mv.cells.end(), [&](const MapCellOut& c) {
-						ImVec2 p;
-						if (!pr.Project(cam.tx + c.x + c.size * 0.5f, cam.ty + c.y + c.size * 0.5f, cam.tz, p)) return false;   // behind the camera plane: let the exact test decide
-						const float m = 0.45f * std::max(W, H);
-						return p.x < -m || p.x > W + m || p.y < -m || p.y > H + m;
-					}), mv.cells.end());
 				}
+				for (auto& swatch : mv.swatches) swatch.visible = false;
 				s_quads.clear();
 				struct Run { bool on = false; float x0 = 0, y = 0, s = 0, z0 = 0, z1 = 0; int n = 0; unsigned color = 0; } run;
 				// the terrain height for a square: from the stored height grid, or - where that has nothing yet - straight from the newest depth capture
-				auto groundZ = [&](float x, float y, float* z) {
-					if (TerrainHeightRobust(x, y, z)) return true;
+				// Index heights by the retained cell list. Panning or rotating changes projection,
+				// while a new list or changed terrain invalidates the corresponding samples.
+				struct Heights { float z[4]{}; unsigned sampled = 0; };
+				static std::vector<Heights> heights;
+				if (refreshCells || gridRevision != s_key.gridRevision || (gridRevision & 1u)) heights.assign(mv.cells.size(), Heights{});
+				auto groundZ = [&](Heights& cache, unsigned part, float x, float y, float* z) {
+					if (!(cache.sampled & (1u << part))) {
+						if (!TerrainHeightRobust(x, y, &cache.z[part])) cache.z[part] = NAN;
+						cache.sampled |= 1u << part;
+					}
+					if (std::isfinite(cache.z[part])) { *z = cache.z[part]; return true; }
 					return depth && DepthSurfaceZ(*depth, x, y, cam.tz, 400.f, z);
 				};
 				auto flush = [&]() {
 					if (!run.on) return;
 					run.on = false;
-					const float wx0 = cam.tx + run.x0, wy = cam.ty + run.y, wx1 = wx0 + run.s * run.n;
+					const float wx0 = mv.centerX + run.x0, wy = mv.centerY + run.y, wx1 = wx0 + run.s * run.n;
 					// under the ground / behind a ridge: test the first and the last square of the run (both must be hidden)
 					if (depth && DepthHidden(*depth, wx0 + run.s * 0.5f, wy + run.s * 0.5f, run.z0) && DepthHidden(*depth, wx1 - run.s * 0.5f, wy + run.s * 0.5f, run.z1)) return;
 					const float zm = 0.5f * (run.z0 + run.z1);
 					ImVec2 mid;
 					if (!pr.Project(0.5f * (wx0 + wx1), wy + run.s * 0.5f, zm, mid)) return;
 					if (mid.x < -60.f || mid.x > W + 60.f || mid.y < -60.f || mid.y > H + 60.f) return;
-					if (mid.y > H * 0.90f) return;
 					SmQuad q;
 					if (!pr.Project(wx0, wy, run.z0, q.p[0]) || !pr.Project(wx1, wy, run.z1, q.p[1]) || !pr.Project(wx1, wy + run.s, run.z1, q.p[2]) || !pr.Project(wx0, wy + run.s, run.z0, q.p[3])) return;
 					q.col = (run.color & 0x00FFFFFF) | ((run.color >> 24) == 0x40 ? 0x40000000 : 0xAA000000);
 					s_quads.push_back(q);
 				};
-				for (const auto& c : mv.cells) {
-					const float wx = cam.tx + c.x, wy = cam.ty + c.y, hs = c.size * 0.5f;
+				const float margin = 0.45f * std::max(W, H);
+				for (size_t index = 0; index < mv.cells.size(); ++index) {
+					const auto& c = mv.cells[index];
+					const float wx = mv.centerX + c.x, wy = mv.centerY + c.y, hs = c.size * 0.5f;
+					if (wx > cam.tx + half || wx + c.size < cam.tx - half || wy > cam.ty + half || wy + c.size < cam.ty - half) continue;
+					ImVec2 approx;
+					if (pr.Project(wx + hs, wy + hs, cam.tz, approx) &&
+						(approx.x < -margin || approx.x > W + margin || approx.y < -margin || approx.y > H + margin)) continue;
 					if (c.size >= 24.f) {   // big (coarse) squares are drawn as 2 x 2 pieces, each with its own height and its own visibility test, so they hug the terrain like the fine ones
 						flush();
 						const float s = c.size * 0.5f;
 						for (int py = 0; py < 2; ++py) for (int px = 0; px < 2; ++px) {
 							const float qx = wx + px * s, qy = wy + py * s;
 							float qz;
-								if (!groundZ(qx + s * 0.5f, qy + s * 0.5f, &qz)) continue;
+								if (!groundZ(heights[index], py * 2 + px, qx + s * 0.5f, qy + s * 0.5f, &qz)) continue;
 								ImVec2 mid;
 								if (!pr.Project(qx + s * 0.5f, qy + s * 0.5f, qz, mid)) continue;
 								if (depth && DepthHidden(*depth, qx + s * 0.5f, qy + s * 0.5f, qz)) continue;
 								if (mid.x < -60.f || mid.x > W + 60.f || mid.y < -60.f || mid.y > H + 60.f) continue;
-								if (mid.y > H * 0.90f) continue;
+								if (c.biomeId && mid.x >= 0 && mid.x < W && mid.y >= 0 && mid.y < H)
+									for (auto& b : mv.swatches) if (b.id == c.biomeId) { b.visible = true; break; }
 								SmQuad q;
 								if (!pr.Project(qx, qy, qz, q.p[0]) || !pr.Project(qx + s, qy, qz, q.p[1]) || !pr.Project(qx + s, qy + s, qz, q.p[2]) || !pr.Project(qx, qy + s, qz, q.p[3])) continue;
 								q.col = (c.color & 0x00FFFFFF) | ((c.color >> 24) == 0x40 ? 0x40000000 : 0xAA000000);
@@ -1212,7 +1287,7 @@ namespace rs
 						}
 					const int maxRun = c.size * ppm < 7.f ? 8 : 1;   // squares narrower than 7 pixels are joined, wider ones are not
 					float z;
-					if (!groundZ(wx + hs, wy + hs, &z)) { flush(); continue; }   // no terrain seen here yet
+					if (!groundZ(heights[index], 0, wx + hs, wy + hs, &z)) { flush(); continue; }   // no terrain seen here yet
 					if (run.on && run.s == c.size && run.y == c.y && run.color == c.color && run.n < maxRun && std::fabs(c.x - (run.x0 + run.s * run.n)) < 0.01f && std::fabs(z - run.z1) < 1.5f) {
 						++run.n; run.z1 = z;
 					} else {
@@ -1224,25 +1299,39 @@ namespace rs
 				if (VerboseLogsEnabled()) ++completedBuilds;
 				visibleValid = false;
 				s_key.generation = mapGeneration;
+				s_key.gridRevision = gridRevision;
 				s_key.tz = cam.tz; s_key.coarse = s_coarseView; s_key.bounded = haveBounds;
 				std::memcpy(s_key.bounds, bnd, sizeof(bnd));
 				s_key.valid = true; s_key.tx = cam.tx; s_key.ty = cam.ty; s_key.dist = cam.dist; s_key.W = W; s_key.H = H; s_key.rev = rev; s_key.depth = depth; s_key.hadDepth = bool(depth); s_key.built = tickNow;
 				std::memcpy(s_key.proj, cam.proj, sizeof(s_key.proj));
 			}
-				const bool recorded = terrainDrawn.exchange(false);
+				const auto frame = terrainFrame.fetch_add(1);
+				const bool recorded = terrainDrawn.load() == frame;
+				static unsigned missed = 0;
+				static bool lastPreUI = false;
+				static UINT lastW = 0, lastH = 0;
+				if (!terrainPublished.load() || lastW != outputWidth || lastH != outputHeight || recorded) missed = 0;
+				else if (lastPreUI && missed < 4) ++missed;
+				lastW = outputWidth; lastH = outputHeight;
 				const bool canBatch = g_fmt == DXGI_FORMAT_R8G8B8A8_UNORM && !terrainFailed.load()
 					&& !s_quads.empty() && mapGeneration == MapGeneration();
-				const bool preUI = canBatch && W == 5120 && H == 1440 && originalComposite && VerboseLogsEnabled();
+				const bool preUI = canBatch && compatibleOutput && W == outputWidth && H == outputHeight
+					&& originalComposite && missed < 4;
+				const bool routeChanged = lastPreUI != preUI;
+				lastPreUI = preUI;
+				if (routeChanged) RS_VERBOSE_LOG("surface terrain route: preUI=%d output=%ux%u missed=%u", preUI, outputWidth, outputHeight, missed);
 				auto publish = [&](const std::vector<SmQuad>& quads, bool changed) {
-					if ((changed || !terrainPublished.load()) && !PublishTerrain(g_dev, quads, mapGeneration, preUI)) {
+					if ((changed || routeChanged || !terrainPublished.load()) && !PublishTerrain(g_dev, quads, mapGeneration, preUI)) {
 						if (!terrainFailed.exchange(true)) Log("surface map: terrain upload failed, using ImGui");
 						return false;
 					}
 					terrainWanted = terrainPublished.load();
 					return terrainWanted;
 				};
+				// On a first frame or isolated missed composite, wait for the next native pass.
+				// Painting at Present here would briefly cover the native POIs.
 				if (preUI) publish(s_quads, rebuild);
-				if (!recorded) {
+				if (!preUI && !recorded) {
 					// A prompt over the map (fast travel...) is a centred box: leave that area free so the squares do not cover it.
 					static std::vector<SmQuad> s_visible;
 					static bool lastBlocked = false;
@@ -1261,6 +1350,7 @@ namespace rs
 						};
 						s_visible.clear();
 						for (const SmQuad& q : s_quads) {
+							if ((q.p[0].y + q.p[1].y + q.p[2].y + q.p[3].y) * 0.25f > H * 0.90f) continue;
 							if (overlaps(q, cardLeft, H * 0.04f, cardRight, H * 0.76f)) continue;
 							if (blocked && overlaps(q, W * 0.29f, H * 0.27f, W * 0.71f, H * 0.62f)) continue;
 							s_visible.push_back(q);
@@ -1292,6 +1382,7 @@ namespace rs
 
 			// "if I build here": outpost-radius circle around the mouse cursor (the map centre when the cursor is not over terrain)
 			float bx = cam.tx, by = cam.ty;
+			const auto range = ResolveRings(g_overlayInner, g_overlayOuter);
 			bool continuousView = false;
 			{
 				// with a prompt open the mouse belongs to the prompt: keep the last point so the "Build at the +" numbers do not change under it
@@ -1330,7 +1421,7 @@ namespace rs
 						by = s_by + (by - s_by) * 0.5f;
 					}
 				}
-				const float radii[] = { RingRadius(g_overlayInner, false), RingRadius(g_overlayOuter, true) };
+				const float radii[] = { range.primary, range.outer };
 				const float ringZ = cam.tz;
 				static SurfaceRing cached[2];
 				static unsigned sampledRevision = 0;
@@ -1349,7 +1440,7 @@ namespace rs
 					for (int i = 0; i < 2; ++i) {
 						auto& ring = cached[i];
 						ring.SetRadius(radii[i]);
-						if (!(revision & 1u)) ring.Sample(bx, by);
+						if (ring.count && !(revision & 1u)) ring.Sample(bx, by);
 					}
 					if (!(revision & 1u)) TerrainHeightRobust(bx, by, &centerZ, true);
 					retry = (revision & 1u) || TerrainRevision() != revision || MapGeneration() != mapGeneration;
@@ -1361,7 +1452,7 @@ namespace rs
 						sampledAt = tickNow;
 						if (VerboseLogsEnabled() && (!lastReport || tickNow - lastReport >= 5000)) {
 							lastReport = tickNow;
-							for (const auto& ring : cached)
+							for (const auto& ring : cached) if (ring.count)
 								RS_VERBOSE_LOG("surface ring terrain: radius=%.2f mode=%s supported=%d/%d spikes=%d filled=%d revision=%u",
 									ring.radius, ring.terrain ? "terrain" : "flat", ring.supported, ring.count, ring.spikes, ring.terrain ? ring.filled : 0, revision);
 						}
@@ -1372,6 +1463,7 @@ namespace rs
 					const int ri = MatchesBeacon(radii[0]) ? 1 - pass : pass;
 					auto& ring = cached[ri];
 					const float R = radii[ri];
+					if (!ring.count) continue;
 					if (refresh || !camSame) ring.Project(pr, bx, by, ringZ);
 					for (int first = 0; first <= ring.count;) {
 						int end = first;
@@ -1398,7 +1490,8 @@ namespace rs
 
 			// legend, top-right
 			const float lx = W - 330.f, ly = 70.f;
-			dl->AddRectFilled(ImVec2(lx - 10, ly - 8), ImVec2(W - 20, ly + 26.f + mv.legend.size() * 20.f), IM_COL32(10, 12, 16, 200), 4.f);
+			const auto extraRows = int(!mv.playerBiome.empty()) + std::count_if(mv.swatches.begin(), mv.swatches.end(), [](const auto& b) { return b.visible; });
+			dl->AddRectFilled(ImVec2(lx - 10, ly - 8), ImVec2(W - 20, ly + 26.f + (mv.legend.size() + extraRows) * 20.f), IM_COL32(10, 12, 16, 200), 4.f);
 			dl->AddText(ImVec2(lx, ly), IM_COL32(255, 255, 255, 230), "Nearest to you");
 			float yy = ly + 22.f;
 			for (const auto& e2 : mv.legend) {
@@ -1408,14 +1501,25 @@ namespace rs
 				dl->AddText(ImVec2(lx + 20, yy), IM_COL32(235, 235, 235, 235), line);
 				yy += 20.f;
 			}
+			if (!mv.playerBiome.empty()) {
+				char label[256];
+				snprintf(label, sizeof(label), "Player biome: %s", mv.playerBiome.c_str());
+				dl->AddText(ImVec2(lx, yy), IM_COL32(235, 235, 235, 235), label);
+				yy += 20.f;
+			}
+			for (const auto& biome : mv.swatches) if (biome.visible) {
+				dl->AddRectFilled(ImVec2(lx, yy + 2), ImVec2(lx + 12, yy + 14), biome.color);
+				dl->AddText(ImVec2(lx + 20, yy), IM_COL32(235, 235, 235, 235), biome.name.c_str());
+				yy += 20.f;
+			}
 			{
-				static std::vector<AreaEntry> area;
-				float known = 0.f;
-				GetAreaSummary(bx, by, GetRadius(), area, known);
+				const auto& summary = GetAreaSummary(bx, by, range);
+				const auto& area = summary.rows;
+				static const std::string paletteHint = GetKeys().palette > 0 ? KeyName(GetKeys().palette) + " - Toggle Color Palette" : "";
 				float y2 = yy + 10.f;
-				dl->AddRectFilled(ImVec2(lx - 10, y2 - 6.f), ImVec2(W - 20, y2 + 68.f + (g_mapCoordinates ? 100.f : 0.f) + std::max<size_t>(1, area.size()) * 20.f), IM_COL32(10, 12, 16, 200), 4.f);
+				dl->AddRectFilled(ImVec2(lx - 10, y2 - 6.f), ImVec2(W - 20, y2 + 68.f + (g_mapCoordinates ? 100.f : 0.f) + (std::max<size_t>(1, area.size()) + summary.hasOuter + !paletteHint.empty()) * 20.f), IM_COL32(10, 12, 16, 200), 4.f);
 				char hd[96];
-				snprintf(hd, sizeof(hd), "Build at the +%s", known < 0.95f ? "  scanning..." : "");
+				snprintf(hd, sizeof(hd), "Build at the +%s", range.primary && summary.partial ? "  partial scan" : "");
 				dl->AddText(ImVec2(lx, y2), IM_COL32(255, 255, 255, 230), hd);
 				y2 += 22.f;
 				static DWORD coordinateTick = 0;
@@ -1424,12 +1528,12 @@ namespace rs
 				static bool wasEnabled = false;
 				const bool fresh = !continuousView || mapGeneration != coordinateGeneration || g_mapCoordinates != wasEnabled;
 				const bool heartbeat = tickNow - coordinateTick >= 1000;
-				if (fresh || pointX != bx || pointY != by || depthChanged || heartbeat) {
+				if (fresh || pointX != bx || pointY != by || depthChanged || heightsChanged || heartbeat) {
 					coordinateGeneration = mapGeneration;
 					if (fresh || heartbeat) coordinateTick = tickNow;
 					pointX = bx; pointY = by;
 					if (!TerrainHeightRobust(bx, by, &pointZ)) pointZ = NAN;
-					if (g_mapCoordinates || (VerboseLogsEnabled() && (fresh || heartbeat)))
+					if (g_mapCoordinates)
 						RequestMapCoordinates(bx, by, pointZ, fresh);
 				}
 				wasEnabled = g_mapCoordinates;
@@ -1457,30 +1561,23 @@ namespace rs
 					drawEstimate("Player", playerEstimate); drawEstimate("Point", pointEstimate);
 					dl->AddText(ImVec2(lx, y2), IM_COL32(175, 175, 175, 230), g_coordinateDMS ? "Estimated DMS" : "Estimated radians"); y2 += 20.f;
 				}
-				if (area.empty()) dl->AddText(ImVec2(lx, y2), IM_COL32(200, 200, 200, 220), "no resources found");
-				for (auto& e3 : area) {
+				if (area.empty()) dl->AddText(ImVec2(lx, y2), IM_COL32(200, 200, 200, 220), !range.primary ? "Area rings disabled" : summary.partial ? "No resources found yet" : "No resources found");
+				bool outer = false;
+				for (const auto& e3 : area) {
+					if (e3.outerOnly && !outer) {
+						dl->AddText(ImVec2(lx, y2), IM_COL32(210, 210, 210, 230), "----- Outer Radius -----");
+						outer = true; y2 += 20.f;
+					}
 					dl->AddRectFilled(ImVec2(lx, y2 + 2), ImVec2(lx + 12, y2 + 14), e3.color);
 					char l3[96];
 					snprintf(l3, sizeof(l3), "%-14s %3.0f%%", e3.name.c_str(), e3.coverage * 100.f);
 					dl->AddText(ImVec2(lx + 20, y2), IM_COL32(235, 235, 235, 235), l3);
 					y2 += 20.f;
 				}
+				if (area.empty()) y2 += 20.f;
+				if (!paletteHint.empty()) dl->AddText(ImVec2(lx, y2), IM_COL32(210, 210, 210, 230), paletteHint.c_str());
 			}
-			if (!mv.playerBiome.empty()) {
-				char label[256];
-				snprintf(label, sizeof(label), "Player biome: %s", mv.playerBiome.c_str());
-				dl->AddText(ImVec2(W * 0.72f, H * 0.88f), IM_COL32(235, 235, 235, 235), label);
-			}
-			static const std::string hints[] = { SurfaceHint(false), SurfaceHint(true) };
-			const char* info = hints[BiomeOverlayEnabled()].c_str();
-			{
-				const ImVec2 ts = ImGui::CalcTextSize(info);
-				const float tx0 = W * 0.5f - ts.x * 0.5f;
-				dl->AddRectFilled(ImVec2(tx0 - 10.f, 3.f), ImVec2(tx0 + ts.x + 10.f, 13.f + ts.y), IM_COL32(10, 12, 16, 200), 4.f);
-				dl->AddText(ImVec2(tx0, 8.f), IM_COL32(255, 255, 255, 230), info);
-			}
-
-			{   // scale bar under the banner: how far the map is zoomed (pixels per metre at the point the camera looks at)
+			{   // scale bar: how far the map is zoomed (pixels per metre at the point the camera looks at)
 				static const float steps[] = { 10, 25, 50, 100, 250, 500, 1000, 2000, 5000, 10000 };
 				float len = steps[0];
 				for (float s : steps) { len = s; if (s * ppm >= 110.f) break; }
@@ -1488,7 +1585,7 @@ namespace rs
 				char lab[48];
 				if (len >= 1000.f) snprintf(lab, sizeof(lab), "%.0f km", len / 1000.f); else snprintf(lab, sizeof(lab), "%.0f m", len);
 				const ImVec2 ts = ImGui::CalcTextSize(lab);
-				const float cx = W * 0.5f, y0 = 44.f;
+				const float cx = W * 0.5f, y0 = 12.f;
 				dl->AddRectFilled(ImVec2(cx - px * 0.5f - 12.f, y0 - 4.f), ImVec2(cx + px * 0.5f + 12.f, y0 + 12.f + ts.y), IM_COL32(10, 12, 16, 200), 4.f);
 				const ImU32 white = IM_COL32(255, 255, 255, 235);
 				dl->AddLine(ImVec2(cx - px * 0.5f, y0 + 4.f), ImVec2(cx + px * 0.5f, y0 + 4.f), white, 2.f);
@@ -1507,17 +1604,22 @@ namespace rs
 			if (idx >= g_frames.size()) return;
 			auto& f = g_frames[idx];
 
+			const bool trace = VerboseLogsEnabled();
+			LARGE_INTEGER start{}, ready{}, drawn{};
+			if (trace) QueryPerformanceCounter(&start);
 			if (!WaitFence(g_fence, f.fenceVal)) {
 				g_failed = true;
 				Log("overlay: frame completion unconfirmed, disabled");
 				return;
 			}
 
+			if (trace) QueryPerformanceCounter(&ready);
 			ImGui_ImplDX12_NewFrame();
 			ImGui_ImplWin32_NewFrame();
 			ImGui::NewFrame();
 			DrawUI();
 			ImGui::Render();
+			if (trace) QueryPerformanceCounter(&drawn);
 
 			f.alloc->Reset();
 			g_cl->Reset(f.alloc, nullptr);
@@ -1552,6 +1654,34 @@ namespace rs
 			if (FAILED(g_queue.load()->Signal(g_fence, f.fenceVal))) {
 				g_failed = true;
 				Log("overlay: frame signal failed, disabled");
+			}
+			if (trace) {
+				// CPU submission and waits only. No extra GPU operations or per-frame log I/O.
+				static struct Timing {
+					DWORD since = 0;
+					unsigned frames = 0;
+					long long wait = 0, ui = 0, submit = 0, peak = 0;
+				} timings[3];
+				const int view = g_smActive ? 2 : g_miniVisible ? 1 : 0;
+				auto& t = timings[view];
+				LARGE_INTEGER done{};
+				QueryPerformanceCounter(&done);
+				const DWORD now = GetTickCount();
+				if (!t.frames) t.since = now;
+				++t.frames;
+				t.wait += ready.QuadPart - start.QuadPart;
+				t.ui += drawn.QuadPart - ready.QuadPart;
+				t.submit += done.QuadPart - drawn.QuadPart;
+				t.peak = std::max(t.peak, done.QuadPart - start.QuadPart);
+				if (now - t.since >= 5000) {
+					LARGE_INTEGER freq{};
+					QueryPerformanceFrequency(&freq);
+					const double ms = 1000. / freq.QuadPart;
+					RS_VERBOSE_LOG("overlay CPU: view=%s frames=%u meanMs(wait=%.3f ui=%.3f submit=%.3f) peakTotalMs=%.3f",
+						view == 2 ? "surface" : view == 1 ? "mini" : "panel", t.frames,
+						ms*t.wait/t.frames, ms*t.ui/t.frames, ms*t.submit/t.frames, ms*t.peak);
+					t = {};
+				}
 			}
 		}
 
@@ -1664,6 +1794,7 @@ namespace rs
 					if (d.BufferDesc.Format != g_fmt) { g_failed = true; Log("overlay: output format changed, disabled"); }
 					else if (d.BufferCount != g_rtvHeap->GetDesc().NumDescriptors) { g_failed = true; Log("overlay: buffer count changed, disabled"); }
 					else if (!CreateFrames(sc3, d.BufferCount)) { g_failed = true; Log("overlay: recreate frames failed, disabled"); ReleaseFrames(); }
+					else CheckOutput(g_frames[0].backbuf->GetDesc());
 					sc3->Release();
 				}
 			}
@@ -1673,6 +1804,7 @@ namespace rs
 		LRESULT CALLBACK DummyProc(HWND h, UINT m, WPARAM w, LPARAM l) { return DefWindowProcW(h, m, w, l); }
 	}
 
+	void QueueMapFeature(MapFeature feature) { ++g_featurePress[static_cast<int>(feature)]; }
 	bool OverlaySurfaceOn() { return g_smEnabled.load(); }
 	void OverlayToggleSurface() { g_smEnabled = !g_smEnabled.load(); }
 	bool OverlayMapPromptOpen() { return g_menuBlocksMap.load(); }
@@ -1741,12 +1873,13 @@ namespace rs
 			if (MH_CreateHook(presentAddr, reinterpret_cast<void*>(&HookPresent), reinterpret_cast<void**>(&oPresent)) != MH_OK) break;
 			if (MH_CreateHook(resizeAddr, reinterpret_cast<void*>(&HookResize), reinterpret_cast<void**>(&oResize)) != MH_OK) break;
 			if (MH_CreateHook(execAddr, reinterpret_cast<void*>(&HookExec), reinterpret_cast<void**>(&oExec)) != MH_OK) break;
-			if (VerboseLogsEnabled()) {
+			{
 				auto pass = reinterpret_cast<void*>(addr::Resolve(addr::ScaleformComposite));
 				findPassResource = reinterpret_cast<FindPassResourceFn>(addr::Resolve(addr::FindPassResource));
-				const bool hooked = pass && findPassResource && MH_CreateHook(pass, reinterpret_cast<void*>(&HookComposite),
+				const bool hooked = pass && findPassResource && addr::Resolve(addr::RenderGraphContext) && MH_CreateHook(pass, reinterpret_cast<void*>(&HookComposite),
 					reinterpret_cast<void**>(&originalComposite)) == MH_OK;
-				RS_VERBOSE_LOG("surface composite: native pass trace %s", hooked ? "installed" : "unavailable");
+				if (!hooked) originalComposite = nullptr;
+				Log("surface composite: native pass hook %s", hooked ? "installed" : "unavailable");
 			}
 			if (MH_EnableHook(MH_ALL_HOOKS) != MH_OK) break;
 			ok = true;

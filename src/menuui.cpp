@@ -119,7 +119,7 @@ namespace rs
 		{
 			const Keys& k = GetKeys();
 			std::uint64_t h = 14695981039346656037ull;
-			for (int vk : { k.panel, k.miniMap, k.cycle }) Mix(h, static_cast<std::uint64_t>(vk));
+			for (int vk : { k.panel, k.miniMap, k.cycle, k.biome, k.coordinates }) Mix(h, static_cast<std::uint64_t>(vk));
 			for (const PadBind* b : { &k.pad.panel, &k.pad.miniMap, &k.pad.cycle, &k.pad.surface }) { Mix(h, b->buttons); Mix(h, b->lt); Mix(h, b->rt); }
 			Mix(h, k.pad.enabled); Mix(h, k.pad.playStationNames); Mix(h, padMode);
 			return h;
@@ -234,8 +234,10 @@ namespace rs
 		// whenever the mouse wheel zooms), found by instance name. The game rebuilds its button list whenever its state changes (the scanner: what you look at; the map:
 		// the screen), which drops ours from the bar's manager: the manager's button count is checked every frame and ours are registered again when it differs.
 		struct Hint { const char* name; const char* label; };
-		constexpr int kHintCount = 3;
-		constexpr Hint kHints[kHintCount] = { { "ORM_Panel", "OUTPOST PANEL" }, { "ORM_Mini", "MINI MAP" }, { "ORM_Cycle", "CYCLE RESOURCES" } };
+		constexpr int kHintCount = 5;
+		constexpr int kMaxManagedButtons = 32; // Surface Map observed with 18 entries including our hints
+		constexpr Hint kHints[kHintCount] = { { "ORM_Panel", "OUTPOST PANEL" }, { "ORM_Mini", "MINI MAP" }, { "ORM_Cycle", "CYCLE RESOURCES" },
+			{ "ORM_Biomes", "BIOMES" }, { "ORM_Angles", "LAT/LON" } };
 
 		struct BarSpec
 		{
@@ -245,7 +247,7 @@ namespace rs
 			bool onMap;           // the Surface Map's bar: the cycle button's controller cap is the Surface Map button (LB), not the gameplay one
 		};
 		constexpr BarSpec kScannerBar{ "ButtonBar_mc", "ButtonBar_mc.MyButtonManager", 0x7, false };
-		constexpr BarSpec kMapBar{ "ButtonHintBar_mc.HintBar_mc", "ButtonHintBar_mc.HintBar_mc.MyButtonManager", 0x4, true };
+		constexpr BarSpec kMapBar{ "ButtonHintBar_mc.HintBar_mc", "ButtonHintBar_mc.HintBar_mc.MyButtonManager", 0x1c, true };
 
 		struct BarState
 		{
@@ -263,6 +265,11 @@ namespace rs
 		void HintCaps(const BarSpec& spec, int i, std::string& pc, std::string& pad)
 		{
 			const Keys& k = GetKeys();
+			if (i >= 3) {
+				pc = PcCap(i == 3 ? k.biome : k.coordinates);
+				pad = "-";
+				return;
+			}
 			pc = PcCap(i == 0 ? k.panel : i == 1 ? k.miniMap : k.cycle);
 			const PadBind& bind = i == 0 ? k.pad.panel : i == 1 ? k.pad.miniMap : (spec.onMap ? k.pad.surface : k.pad.cycle);
 			pad = k.pad.enabled ? PadCap(bind) : std::string("-");
@@ -309,7 +316,7 @@ namespace rs
 		{
 			unsigned mask = 0;
 			const int n = ManagedButtons(menu, spec);
-			for (int index = 0; index < n && index < 32; ++index) {
+			for (int index = 0; index < n && index < kMaxManagedButtons; ++index) {
 				Ref item;
 				if (!item.Resolve(menu, spec.manager) || !item.Item("GetButtonByIndex", index)) continue;
 				const int hint = OurHint(item);
@@ -362,10 +369,11 @@ namespace rs
 		bool ComposeOrder(void* menu, const BarSpec& spec, unsigned wanted)
 		{
 			const int n = ManagedButtons(menu, spec);
-			Ref items[16];
-			if (n < 2 || n > 16) return false;
-			int order[16], games = 0, mine = 0, lastGame = -1, k = 0;
-			bool isMine[16];
+			if (n < 2 || n > kMaxManagedButtons) return false;
+			// Managed refs must keep their original addresses across ClearButtons and AddButton.
+			Ref items[kMaxManagedButtons];
+			int order[kMaxManagedButtons], games = 0, mine = 0, lastGame = -1, k = 0;
+			bool isMine[kMaxManagedButtons];
 			for (int index = 0; index < n; ++index) {
 				if (!items[index].Resolve(menu, spec.manager) || !items[index].Item("GetButtonByIndex", index)) return false;
 				isMine[index] = OurHint(items[index]) >= 0;
@@ -417,14 +425,15 @@ namespace rs
 				if (!(wanted >> i & 1)) continue;
 				std::string pc, pad;
 				HintCaps(spec, i, pc, pad);
+				const bool showPad = padMode && i < 3;
 				Ref pcText, padText, pcClip, padClip;
 				// the cap clips have a SetText of their own that also sizes the key box to the text; writing into their text field leaves the box as it was
 				const Value pcArg = Value::String(pc.c_str()), padArg = Value::String(pad.c_str());
 				if (OpenHint(pcText, menu, spec, i, "PCButton_mc.ButtonInstance_mc")) pcText.Call("SetText", &pcArg, 1);
 				if (OpenHint(padText, menu, spec, i, "ConsoleButton_mc.ButtonInstance_mc")) padText.Call("SetText", &padArg, 1);
-				if (OpenHint(pcClip, menu, spec, i, "PCButton_mc")) pcClip.SetBool("visible", !padMode);
-				if (OpenHint(padClip, menu, spec, i, "ConsoleButton_mc")) padClip.SetBool("visible", padMode);
-				widths = FitBackground(menu, spec, i, padMode) || widths;
+				if (OpenHint(pcClip, menu, spec, i, "PCButton_mc")) pcClip.SetBool("visible", !showPad);
+				if (OpenHint(padClip, menu, spec, i, "ConsoleButton_mc")) padClip.SetBool("visible", showPad);
+				widths = FitBackground(menu, spec, i, showPad) || widths;
 			}
 			return widths;
 		}
@@ -500,13 +509,17 @@ namespace rs
 		// ===============================================================================================================================================
 		// Hooks
 		// ===============================================================================================================================================
-		// A left click on our hint button of the Surface Map's bar does what its key does (the cycle hint is the only one there); the click itself is refused in HookShouldHandle.
+		// A left click on our hint button of the Surface Map's bar does what its key does; the click itself is refused in HookShouldHandle.
 		void MapHintClick(unsigned hover)
 		{
 			static bool s_down = false;
 			const HWND wnd = GameWindow();
 			const bool down = wnd && GetForegroundWindow() == wnd && (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
-			if (down && !s_down && (hover >> 2 & 1)) MapCycleFilter();
+			if (down && !s_down) {
+				if (hover & (1u << 2)) MapCycleFilter();
+				else if (hover & (1u << 3)) QueueMapFeature(MapFeature::Biomes);
+				else if (hover & (1u << 4)) QueueMapFeature(MapFeature::Coordinates);
+			}
 			s_down = down;
 		}
 

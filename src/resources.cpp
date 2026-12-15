@@ -29,7 +29,7 @@
 
 namespace rs
 {
-	static std::atomic<bool> g_useGameResourceColors{ false };
+	static std::atomic<bool> g_useGameResourceColors{ true };
 	static std::atomic<bool> g_paletteDirty{ false };
 	void SetUseGameResourceColors(bool enabled) { if (g_useGameResourceColors.exchange(enabled) != enabled) g_paletteDirty = true; }
 	bool UseGameResourceColors() { return g_useGameResourceColors.load(); }
@@ -53,7 +53,7 @@ namespace rs
 	static std::atomic<bool> g_pointPending{ false };
 	static std::atomic<bool> g_coordinateDisplayEnabled{ false };
 	void SetCoordinateDisplayEnabled(bool enabled) { g_coordinateDisplayEnabled = enabled; }
-	bool CoordinateSamplingNeeded() { return g_coordinateDisplayEnabled.load() || VerboseLogsEnabled(); }
+	bool CoordinateSamplingNeeded() { return g_coordinateDisplayEnabled.load(); }
 	static CoordinateEstimate g_playerCoordinates, g_selectedCoordinates;
 	static void RefreshCoordinateEstimates();
 
@@ -101,8 +101,8 @@ namespace rs
 		GetPlanetFn    g_getPlanet = nullptr;
 		FreeFn         g_free = nullptr;
 
-		float g_radius = kOutpostBeaconBuildRadius;   // OutpostBuildAreaRadius on the base-game beacon
-		float g_spacing = 9.f;   // sample spacing of the outpost-area job (about 870 points for a 150 m circle)
+		std::atomic<RingRange> g_panelRings{ RingRange{} };
+
 		std::mutex g_lock;
 		Snapshot   g_latest;      // written on the game thread (or render thread fallback)
 		bool       g_haveTask = false;
@@ -813,41 +813,66 @@ namespace rs
 		}
 
 		// ---------- area sampling job ----------
-		struct Pt { float x, y; };
+		struct Pt { float x, y; bool outer; };
+
+		// One reusable stencil per report. Sample each zone at grid resolution, with
+		// bounded work even for huge overrides. Never count the inner boundary twice.
+		struct AreaStencil {
+			RingRange rings{};
+			std::vector<Pt> pts;
+			int total[2]{};
+
+			void PreparePoints(RingRange next)
+			{
+				if (rings == next) return;
+				rings = next;
+				pts.clear();
+				total[0] = total[1] = 0;
+				for (int zone = 0; zone < 2; ++zone) {
+					const double radius = zone ? rings.outer : rings.primary;
+					if (radius <= 0) continue;
+					const double inner = zone ? rings.primary : 0.;
+					const double step = std::max(8., radius / 96.);
+					const int n = static_cast<int>(std::floor(radius / step));
+					for (int iy = -n; iy <= n; ++iy) for (int ix = -n; ix <= n; ++ix) {
+						const double d2 = (ix * ix + iy * iy) * step * step;
+						if (d2 > radius * radius || (zone && d2 <= inner * inner)) continue;
+						pts.push_back({ float(ix * step), float(iy * step), zone != 0 });
+						++total[zone];
+					}
+					if (zone && total[1] < 8) {
+						// A very thin annulus can fall between lattice points.
+						const float mid = float(0.5 * (inner + radius));
+						const int count = std::max(8, int(6.2831853 * mid / step));
+						for (int i = 0; i < count; ++i) {
+							const float angle = 6.2831853f * i / count;
+							pts.push_back({ mid * std::cos(angle), mid * std::sin(angle), true });
+						}
+						total[1] += count;
+					}
+				}
+			}
+		};
+
 		struct Job
 		{
 			bool active = false;
-			float cx = 0, cy = 0, cz = 0, radius = 0;
+			float cx = 0, cy = 0, cz = 0;
 			int planetId = 0;
 			std::uintptr_t mgr = 0;
-			std::vector<Pt> pts;
+			AreaStencil stencil;
 			size_t idx = 0;
-			std::map<std::uintptr_t, int> hits;
+			std::map<std::uintptr_t, std::array<int, 2>> hits;
 		};
 		Job   g_job;
 		bool  g_haveResult = false;
 		float g_lastCx = 0, g_lastCy = 0;
 		DWORD g_lastDone = 0;
 
-		void BuildPoints(Job& j)
-		{
-			j.pts.clear();
-			j.pts.push_back({ 0, 0 });
-			const float sp = g_spacing;
-			constexpr float kTwoPi = 6.2831853f;
-			for (float r = sp; r <= j.radius + 0.01f; r += sp) {
-				const int n = std::max(6, static_cast<int>(std::lround(kTwoPi * r / sp)));
-				const float off = (static_cast<int>(r / sp) & 1) ? 0.5f * kTwoPi / n : 0.f;
-				for (int k = 0; k < n; ++k) {
-					const float a = off + kTwoPi * k / n;
-					j.pts.push_back({ r * std::cos(a), r * std::sin(a) });
-				}
-			}
-		}
-
 		void Publish(Snapshot&& s)
 		{
 			std::lock_guard g(g_lock);
+			s.revision = g_latest.revision + 1;
 			g_latest = std::move(s);
 		}
 
@@ -855,12 +880,15 @@ namespace rs
 		{
 			Snapshot s;
 			s.valid = true;
-			s.radius = j.radius;
-			struct Row { std::uintptr_t r; int c; };
+			s.rings = j.stencil.rings;
+			struct Row { std::uintptr_t r; int c; bool outer; };
 			std::vector<Row> rows;
-			for (auto& kv : j.hits) rows.push_back({ kv.first, kv.second });
-			std::sort(rows.begin(), rows.end(), [](const Row& a, const Row& b) { return a.c > b.c; });
-			std::string key;
+			for (const auto& [id, counts] : j.hits)
+				rows.push_back({ id, counts[0] ? counts[0] : counts[1], counts[0] == 0 });
+			std::sort(rows.begin(), rows.end(), [](const Row& a, const Row& b) {
+				return a.outer != b.outer ? !a.outer : a.c > b.c;
+			});
+			std::string key = std::to_string(s.rings.primary) + "/" + std::to_string(s.rings.outer);
 			for (auto& row : rows) {
 				std::uintptr_t edidPtr = 0;
 				Rd(row.r + off::kResourceEditorIdStr, edidPtr);
@@ -869,16 +897,17 @@ namespace rs
 				std::string type, rarity;
 				ParseEdid(edid, type, rarity, l.name);
 				l.rarity = rarity.empty() ? type : (type.empty() ? rarity : rarity + " " + type);
-				l.richness = static_cast<float>(row.c) / static_cast<float>(std::max<size_t>(1, j.pts.size()));
+				l.outerOnly = row.outer;
+				l.richness = float(row.c) / j.stencil.total[row.outer];
 				s.lines.push_back(l);
-				key += edid + ";";
+				key += (row.outer ? "outer:" : "primary:") + edid + ";";
 			}
 			if (key != g_lastLogged) {
 				g_lastLogged = key;
-				Log("area r=%.0fm around (%.0f, %.0f) planet %d: %d resources, %zu samples", j.radius, j.cx, j.cy, j.planetId, (int)rows.size(), j.pts.size());
+				Log("area r=%.0fm around (%.0f, %.0f) planet %d: %d resources, %zu samples", s.rings.Extent(), j.cx, j.cy, j.planetId, (int)rows.size(), j.stencil.pts.size());
 				for (size_t i = 0; i < rows.size(); ++i) {
 					std::uint32_t fid = 0; Rd(rows[i].r + off::kFormId, fid);
-					Log("   %08X %-28s %5.1f%%", fid, s.lines[i].name.c_str(), s.lines[i].richness * 100.f);
+					Log("   %08X %s %-28s %5.1f%%", fid, rows[i].outer ? "outer" : "primary", s.lines[i].name.c_str(), s.lines[i].richness * 100.f);
 				}
 			}
 			g_haveResult = true;
@@ -922,6 +951,7 @@ namespace rs
 				}
 			}
 			LogScannerDiagnostics(); // remains active with views hidden, verbose-only and on game thread
+			if (!g_wantArea.load(std::memory_order_relaxed) || g_worldGone.load()) g_job.active = false;
 			if (!g_wantArea.load(std::memory_order_relaxed) && !g_wantMap.load(std::memory_order_relaxed)) { RefreshCoordinateEstimates(); return; }   // nothing is shown: do no work
 			ProbeWorldspaceBiome(); // once-second identity check; successful metadata cached by cell/world/generation
 			if (g_wantMap.load(std::memory_order_relaxed)) MapFrame();
@@ -944,30 +974,32 @@ namespace rs
 				{ std::lock_guard lk(g_mapLock); g_ctx = { true, mgr, player, planetId }; }
 				if (!g_wantArea.load(std::memory_order_relaxed)) return;   // only the maps need the context; no outpost-panel job
 				const float moved = std::hypot(pos[0] - g_lastCx, pos[1] - g_lastCy);
-				const bool radiusChanged = g_haveResult && std::fabs(g_radius - g_latest.radius) > 0.5f;
+				const RingRange rings = g_panelRings.load();
+				if (rings.primary <= 0) return;
+				if (rings.Extent() > 1e7f) return;
+				const bool radiusChanged = rings != g_latest.rings || planetId != g_job.planetId || mgr != g_job.mgr;
 				if (g_haveResult && !radiusChanged && moved < 10.0f && now - g_lastDone < 20000) return;   // resources do not move: rescan only after walking 10 m (or every 20 s)
 				Job& j = g_job;
 				j.active = true;
 				j.cx = pos[0]; j.cy = pos[1]; j.cz = pos[2];
-				j.radius = g_radius;
+				j.stencil.PreparePoints(rings);
 				j.planetId = planetId;
 				j.mgr = mgr;
 				j.idx = 0;
 				j.hits.clear();
-				BuildPoints(j);
 			}
-			if (!g_wantArea.load(std::memory_order_relaxed)) { g_job.active = false; return; }
+			if (!g_wantArea.load(std::memory_order_relaxed) || g_job.stencil.rings != g_panelRings.load()) { g_job.active = false; return; }
 			Job& j = g_job;
 			std::uintptr_t buf[64];
 			const double tA = QpcMs(), tEnd = tA + 0.35;   // spend at most ~0.35 ms of a frame on the scan
-			for (int k = 0; j.idx < j.pts.size(); ++k, ++j.idx) {
+			for (int k = 0; j.idx < j.stencil.pts.size(); ++k, ++j.idx) {
 				if ((k & 7) == 7 && QpcMs() > tEnd) break;
-				const Pt& p = j.pts[j.idx];
+				const Pt& p = j.stencil.pts[j.idx];
 				const int n = QueryPointRaw(j.mgr, j.cx + p.x, j.cy + p.y, j.cz, buf, 64);
 				if (n < 0) { Fail("Engine call faulted"); return; }
-				for (int i = 0; i < n; ++i) if (buf[i]) ++j.hits[buf[i]];
+				for (int i = 0; i < n; ++i) if (buf[i]) ++j.hits[buf[i]][p.outer];
 			}
-			if (j.idx >= j.pts.size()) {
+			if (j.idx >= j.stencil.pts.size()) {
 				j.active = false;
 				Finish(j);
 			}
@@ -1098,6 +1130,7 @@ namespace rs
 			}
 			return;
 		}
+		if (g_coordinateChecks.size() >= 64) g_coordinateChecks.clear();
 		if (!g_coordinateChecks.insert(key).second) return;
 		double lat = 0, lon = 0; bool inside = false;
 		if (!FitCoordinates(fit, x, y, lat, lon, inside)) return;
@@ -1214,7 +1247,9 @@ namespace rs
 				// Unvalidated models remain diagnostic; the checked model takes the fast path above.
 				RS_VERBOSE_LOG("coordinate method: role=%s selected=%s fitAvailable=%d independentChecks=%u insideAnchorTriangle=%d fitVsGridRadians=%.12g fitLat(Y)=%.9f fitLon(X)=%.9f gridInterpolationLat(Y)=%.9f gridInterpolationLon(X)=%.9f generation=%d", role, "cached-grid-interpolation", fitAvailable, fitAvailable ? calibration.checks : 0u, inside, fitDelta, fitLat, fitLon, gridLat, gridLon, generation);
 				AngularNode raw{};
-				const bool rawValid = VerboseLogsEnabled() && nodeAt(BiomeGrid(xyz[0]), BiomeGrid(xyz[1]), raw);
+				const auto it = nodes.find((std::uint64_t(std::uint32_t(BiomeGrid(xyz[0]))) << 32) | std::uint32_t(BiomeGrid(xyz[1])));
+				const bool rawValid = it != nodes.end();
+				if (rawValid) raw = it->second;
 				RS_VERBOSE_LOG("coordinate estimate: role=%s xyz=(%.3f,%.3f,%.3f) Lat(Y)=%.9f Lon(X)=%.9f nativeGridValid=%d nativeLat(Y)=%.9f nativeLon(X)=%.9f stencil=(%d,%d)..(%d,%d) weights=(%.6f,%.6f,%.6f,%.6f) planet=%08X generation=%d source=estimated-native-centers-see-coordinate-method; estimate, accuracy unverified", role, xyz[0], xyz[1], xyz[2], out.latitude, out.longitude, rawValid, raw.lat, raw.lon, x0, y0, x0+1, y0+1, weights[0], weights[1], weights[2], weights[3], planet, generation);
 			};
 			if (refreshPlayer) {
@@ -1319,8 +1354,7 @@ namespace rs
 	void LogSurfaceMapMarkers(void* state)
 	{
 		if (!CoordinateSamplingNeeded() || !g_haveTask || !addr::Resolve(addr::ReferencePlanetAngles)) return;
-		const bool verbose = VerboseLogsEnabled();
-		if (!verbose) {
+		{
 			std::uintptr_t world = 0; std::uint32_t planet = 0;
 			Rd(g_globalG, world); if (world) Rd(world + off::kWorldPlanetId, planet);
 			std::lock_guard lock(g_coordinateLock);
@@ -1363,9 +1397,9 @@ namespace rs
 			if (!Rd(begin + i * 0x80, snapshot)) { seen[i] = {}; continue; }
 			const auto& raw = snapshot.data;
 			float xyz[3]; std::uint32_t handle = 0;
-			std::uintptr_t text[3]{}, idsBegin = 0, idsEnd = 0;
+			std::uintptr_t text[3]{};
 			std::memcpy(xyz, raw, sizeof(xyz)); std::memcpy(&handle, raw + 0x40, 4);
-			std::memcpy(text, raw + 0x28, sizeof(text)); std::memcpy(&idsBegin, raw + 0x48, 8); std::memcpy(&idsEnd, raw + 0x50, 8);
+			std::memcpy(text, raw + 0x28, sizeof(text));
 			std::uint64_t hash = 14695981039346656037ull;
 			for (unsigned char value : raw) { hash ^= value; hash *= 1099511628211ull; }
 			auto& old = seen[i];
@@ -1373,18 +1407,9 @@ namespace rs
 			old = { hash, handle, true };
 			RS_VERBOSE_LOG("POI marker: index=%zu handle=%08X xyz=(%.3f,%.3f,%.3f) name28='%s' name30='%s' name38='%s' kind=%u flags64-6D=%02X,%02X,%02X,%02X,%02X,%02X,%02X,%02X,%02X,%02X generation=%d", i, handle, xyz[0], xyz[1], xyz[2], PoolString(text[0]).c_str(), PoolString(text[1]).c_str(), PoolString(text[2]).c_str(), unsigned(raw[0x60]) | (unsigned(raw[0x61]) << 8), raw[0x64], raw[0x65], raw[0x66], raw[0x67], raw[0x68], raw[0x69], raw[0x6A], raw[0x6B], raw[0x6C], raw[0x6D], generation);
 			LogMarkerHandleReference(handle, xyz);
-			if (!verbose) { // functional calibration is a bounded one-time pass, not ongoing probe logging
+			{
 				std::lock_guard lock(g_coordinateLock);
 				if (g_coordinateCalibration.checks > 0) break;
-				continue;
-			}
-			if (idsEnd < idsBegin || (idsEnd - idsBegin) % 4 || (idsEnd - idsBegin) / 4 > 128) continue;
-			for (size_t j = 0; j < std::min<size_t>((idsEnd - idsBegin) / 4, 4); ++j) {
-				std::uint32_t formId = 0; if (!Rd(idsBegin + j * 4, formId)) continue;
-				const auto form = GuardedFormLookup(formId); char type[128]{}; std::uint32_t actual = 0;
-				const bool valid = form && Rd(form + off::kFormId, actual) && actual == formId && addr::RttiNameOf(form, type, sizeof(type));
-				RS_VERBOSE_LOG("POI marker linked form: handle=%08X id=%08X resolved=%d RTTI='%s' generation=%d", handle, formId, valid, type, generation);
-				if (valid && std::strcmp(type, ".?AVTESObjectREFR@@") == 0) LogReferenceAngleSample("marker-associated-reference", form, handle);
 			}
 		}
 	}
@@ -1465,7 +1490,7 @@ namespace rs
 		return true;
 	}
 
-	float GetRadius() { return g_radius; }
+	void SetPanelRings(RingRange rings) { g_panelRings.store(rings); }
 
 		void MapSetCoarseOnly(bool on) { g_coarseOnly = on; }
 
@@ -1475,52 +1500,53 @@ namespace rs
 		g_icx = cx; g_icy = cy; g_ihalf = half;
 	}
 
-	void GetAreaSummary(float cx, float cy, float radius, std::vector<AreaEntry>& out, float& known)
+	const AreaSummary& GetAreaSummary(float cx, float cy, RingRange rings)
 	{
-		static float lcx = 1e30f, lcy = 0, lr = 0, lknown = 0;
-		static DWORD lt = 0;
-		static std::vector<AreaEntry> lout;
-		const DWORD tnow = GetTickCount();
-		static bool lastGameColors = false;
-		static int lastGeneration = -1;
-		static long long lastScan = -1;
-		const bool nearby = std::fabs(cx - lcx) < 0.5f && std::fabs(cy - lcy) < 0.5f;
-		if (lastGeneration == MapGeneration() && lastGameColors == UseGameResourceColors() && radius == lr
-			&& ((cx == lcx && cy == lcy && lastScan == g_scanRev) || tnow - lt < (nearby ? 250u : 33u))) {
-			out = lout; known = lknown; return;
-		}
-		out.clear();
-		known = 0.f;
+		static AreaSummary out;
+		static AreaStencil stencil;
+		static float lastX = NAN, lastY = NAN;
+		static DWORD sampled = 0;
+		static int generation = -1;
+		static long long scan = -1;
+		static bool palette = false;
+		const DWORD now = GetTickCount();
+		const bool nearby = std::fabs(cx - lastX) < 0.5f && std::fabs(cy - lastY) < 0.5f;
+		if (generation == MapGeneration() && palette == UseGameResourceColors() && rings == stencil.rings
+			&& ((cx == lastX && cy == lastY && scan == g_scanRev) || now - sampled < (nearby ? 250u : 33u))) return out;
+
+		stencil.PreparePoints(rings);
+		out.rows.clear();
+		out.hasOuter = false;
+		out.partial = true;
+		int hits[2][64]{}, scanned[2]{};
 		std::lock_guard lk(g_mapLock);
-		if (!g_mapPlanet || g_reg.empty()) return;
-		int hits[64]{}; // registry is capped at 62 resources
-		int total = 0, scanned = 0;
-		const float step = 8.f;
-		for (float dy = -radius; dy <= radius; dy += step)
-			for (float dx = -radius; dx <= radius; dx += step) {
-				if (dx * dx + dy * dy > radius * radius) continue;
-				++total;
-				const float wx = cx + dx, wy = cy + dy;
-				std::uint64_t m = g_fine.Get(static_cast<int>(std::floor(wx / g_fine.cell)), static_cast<int>(std::floor(wy / g_fine.cell)));
-					if (m == kUnscanned) m = g_coarse.Get(static_cast<int>(std::floor(wx / g_coarse.cell)), static_cast<int>(std::floor(wy / g_coarse.cell)));
-				if (m == kUnscanned) continue;
-				++scanned;
-				for (; m; m &= m - 1) ++hits[std::countr_zero(m)];
-			}
-		known = total ? static_cast<float>(scanned) / static_cast<float>(total) : 0.f;
-		for (size_t b = 0; b < g_reg.size(); ++b) {
-			if (!hits[b]) continue;
-			AreaEntry e;
-			e.name = g_reg[b].name;
-			e.rarity = g_reg[b].rarity.empty() ? g_reg[b].type : g_reg[b].rarity + " " + g_reg[b].type;
-			e.color = g_reg[b].color; e.rank = g_reg[b].rank;
-			e.coverage = scanned ? static_cast<float>(hits[b]) / static_cast<float>(scanned) : 0.f;
-			out.push_back(e);
+		if (!g_mapPlanet || !g_ctx.valid || g_mapPlanet != g_ctx.planetId) { generation = -1; return out; }
+		for (const auto& p : stencil.pts) {
+			const float wx = cx + p.x, wy = cy + p.y;
+			if (std::fabs(wx) > 1e7f || std::fabs(wy) > 1e7f) continue;
+			auto sample = [&](const Layer& l) { return l.Get(int(std::floor(wx / l.cell)), int(std::floor(wy / l.cell))); };
+			auto m = sample(g_fine);
+			if (m == kUnscanned) m = sample(g_coarse);
+			if (m == kUnscanned) continue;
+			++scanned[p.outer];
+			for (; m; m &= m - 1) ++hits[p.outer][std::countr_zero(m)];
 		}
-		std::sort(out.begin(), out.end(), [](const AreaEntry& a, const AreaEntry& b) { return a.rank != b.rank ? a.rank > b.rank : a.coverage > b.coverage; });
-		lastScan = g_scanRev.load();
-		lastGeneration = MapGeneration(); lastGameColors = UseGameResourceColors();
-		lcx = cx; lcy = cy; lr = radius; lknown = known; lt = tnow; lout = out;
+		out.partial = scanned[0] < stencil.total[0] || scanned[1] < stencil.total[1];
+		for (size_t b = 0; b < g_reg.size(); ++b) {
+			const bool outer = !hits[0][b];
+			if (!hits[outer][b]) continue;
+			const auto& reg = g_reg[b];
+			out.rows.push_back({ reg.name, reg.rarity, reg.color, reg.rank, float(hits[outer][b]) / scanned[outer], outer });
+			out.hasOuter |= outer;
+		}
+		std::sort(out.rows.begin(), out.rows.end(), [](const AreaEntry& a, const AreaEntry& b) {
+			if (a.outerOnly != b.outerOnly) return !a.outerOnly;
+			return a.rank != b.rank ? a.rank > b.rank : a.coverage > b.coverage;
+		});
+		scan = g_scanRev.load();
+		generation = MapGeneration(); palette = UseGameResourceColors();
+		lastX = cx; lastY = cy; sampled = now;
+		return out;
 	}
 
 	void MapCycleFilter()
@@ -1538,16 +1564,15 @@ namespace rs
 		return g_mapRev.load(std::memory_order_relaxed);
 	}
 
-	void GetMapView(MapView& out, float half, float panX, float panY, float mapPx, const float* clip, bool wantCells, bool coarseOnly)
+	void GetMapView(MapView& out, float half, float panX, float panY, float mapPx, const float* clip, bool wantCells, bool coarseOnly, bool mini)
 	{
 		// Reuse the caller's storage. A status-only refresh leaves its visible
 		// cells intact so a new depth image can reproject the same data.
 		out.valid = false;
 		out.filterName.clear();
-		if (wantCells) { out.cells.clear(); out.biomeCells.clear(); }
 		std::lock_guard lk(g_mapLock);
 		ApplyPaletteChange();
-		if (!g_ctx.valid || !g_mapPlanet) return;
+		if (!g_ctx.valid || !g_mapPlanet || g_mapPlanet != g_ctx.planetId) return;
 		float px = 0, py = 0, yaw = 0;
 		Rd(g_ctx.player + off::kRefLocationX, px); Rd(g_ctx.player + off::kRefLocationX + 4, py);
 		Rd(g_ctx.player + off::kRefAngleZ, yaw);   // rotation z sits just before the position (x,y,z at +0x8C): radians, 0 = north, clockwise
@@ -1562,6 +1587,17 @@ namespace rs
 		if (!std::isfinite(mx) || !std::isfinite(my) || std::fabs(mx) > 1e7f || std::fabs(my) > 1e7f) { out.valid = false; return; }
 		g_viewGX = BiomeGrid(mx);
 		g_viewGY = BiomeGrid(my);
+		// A turn changes only the mini map transform. Keep the same visible cells.
+		if (wantCells && out.generation == MapGeneration() && mini
+			&& out.revision == g_mapRev.load() && out.centerX == mx && out.centerY == my
+			&& out.half == half && out.pixels == mapPx && out.mini) wantCells = false;
+		if (wantCells) {
+			out.mini = mini;
+			out.generation = MapGeneration(); out.revision = g_mapRev.load();
+			out.centerX = mx; out.centerY = my; out.half = half; out.pixels = mapPx;
+			out.cells.clear(); out.biomeCells.clear(); out.swatches.clear();
+			++out.cellVersion;
+		}
 		const float ppm = mapPx / (2.f * half);
 
 		auto colorFor = [&](std::uint64_t m) -> unsigned {
@@ -1625,7 +1661,10 @@ namespace rs
 					const float wx = gx * 100.f, wy = gy * 100.f;
 					if (wx + 100.f < minX || wy + 100.f < minY) continue;
 					const auto entry = g_biomes.find(cell.id);
-					if (entry != g_biomes.end()) out.biomeCells.push_back({ wx - mx, wy - my, 100.f, entry->second.color });
+					if (entry == g_biomes.end()) continue;
+					out.biomeCells.push_back({ wx - mx, wy - my, 100.f, entry->second.color, cell.id });
+					if (!out.mini && std::none_of(out.swatches.begin(), out.swatches.end(), [&](const auto& b) { return b.id == cell.id; }))
+						out.swatches.push_back({ cell.id, entry->second.color | 0xff000000u, entry->second.name });
 				}
 			}
 		}
@@ -1685,7 +1724,7 @@ namespace rs
 	{
 		if (!g_haveTask) Step();
 		std::lock_guard g(g_lock);
-		out = g_latest;
+		if (out.revision != g_latest.revision) out = g_latest;
 		if (!out.valid && out.status.empty()) out.status = "Starting...";
 	}
 }

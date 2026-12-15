@@ -76,8 +76,8 @@ The Address Library has no entries for field offsets; they are validated at run 
 - Depth-buffer terrain heights (src/depthcap.cpp) are kept separately. The mod holds references to at most 10 depth textures (and 256 MB of video memory) so the game cannot free them while a readback is pending.
 
 ## Drawing the resource squares on the Surface Map (src/overlay.cpp, src/depthcap.cpp)
-- Each square is placed on the terrain with a height taken from the scene depth buffer (read back every ~66 ms while the view changes, once a second when still).
-  `TerrainHeightRobust` replaces a height that is more than 12 m off the median of its neighbours for resource squares. The radius rings do not sample terrain heights.
+- Each square is placed on the terrain with a height taken from the scene depth buffer (read back every ~66 ms while the view changes, every 400 ms initially and every three seconds once settled).
+  `TerrainHeightRobust` replaces a height that is more than 12 m off the median of its neighbours for resource squares. Surface rings require supported terrain samples and reject discontinuities before projection.
 - The game has no per-point terrain height function, so a square can only be placed where the Surface Map camera has seen the ground.
 - Squares are not depth-tested by the overlay, so a square with a slightly low height used to appear "inside" a hill as a stray dot. `DepthHidden` fixes that
   the way a renderer would: the newest depth capture is kept (`DepthView`, together with the view-projection it was rendered with); a square whose
@@ -86,12 +86,12 @@ The Address Library has no entries for field offsets; they are validated at run 
 - Tried and dropped: wider hole filling of the height grid, hiding a coarse square only once all its fine cells are scanned, rejecting cells whose depth
   samples disagree (rejected far too many valid cells on slopes), and only replacing a known height after a second reading.
 
-### Surface Map frame cost (what keeps it at full frame rate)
-- A still map costs almost nothing: the finished quads are kept (`s_quads`) and only rebuilt when the camera, the map data or (every 3 s) the depth capture changes.
+### Surface Map frame cost
+- The renderer retains finished quads until the view, map data or depth changes. Use overlay CPU and surface redraw summary to separate frame fence waits, UI work, submission and rebuilds. Actual FPS requires an in-game measurement.
 - While the view moves, a rebuild culls squares that are clearly off screen first, then looks up heights and tests visibility.
 - Level of detail follows the zoom: coarse squares (drawn as 2 x 2 pieces of 16 m, each with its own height and visibility test) from the 250 m scale-bar step up, fine squares closer in.
   The fine scan is paused while the coarse view is shown. Joining neighbouring squares into one quad only happens while they are narrower than 7 px.
-- Quads are written straight into the ImGui draw list (`PrimReserve` / `PrimWriteVtx`); `AddQuadFilled` would add an anti-aliasing fringe to every square.
+- RGBA8 terrain uses an instanced draw. Fallback quads are written straight into the ImGui draw list (`PrimReserve` / `PrimWriteVtx`); `AddQuadFilled` would add an anti-aliasing fringe to every square.
 - Tried and dropped: a height at each corner of a coarse square (the corners sit where heights are unreliable, so squares twisted into spikes).
 
 ### Data that arrives late (src/resources.cpp, `Layer::settling`)
@@ -160,9 +160,9 @@ Code: `src/scaleform.*` (guarded access to the movies) and `src/menuui.cpp` (the
   When the squares are on, the resting frame is set to 40 (gold), otherwise 20. The controller / keyboard hold parks the button on frame 10 and steps `HoldAnimClip_mc` through 2..27 by progress; on completion it plays the clip from 28 and the button from 31 (the game's own finish), and puts the clip back on frame 1.
 - **Clicks**: the map places a marker on any left click, including one on the panel. The map menu's `BSInputEventUser` base (+0x10, `ShouldHandleEvent` is slot 1) is hooked and mouse-button events over the button
   rectangle (planet-map position, scaled by the window height) are reported as not handled while the Surface Map is open. The button's own fill still works.
-- **Hint bar entry on the Surface Map**: the map's hint bar (`ButtonHintBar_mc.HintBar_mc`) is the same shared button bar class as the scanner's, so the "cycle resources" entry is a button of our own (same method as the scanner buttons below). The game's spare
+- **Hint bar entry on the Surface Map**: the map's hint bar (`ButtonHintBar_mc.HintBar_mc`) is the same shared button bar class as the scanner's, so Cycle Resources, Biomes and Lat/Lon are buttons of our own (same method as the scanner buttons below). The game's spare
   slots are not used: the `ZoomIn` slot flashes whenever the mouse wheel zooms, which made the cycle hint flash while scrolling.
-- **Scanner hint buttons** (and the map's cycle entry): the scanner's bar (`ButtonBar_mc`, class `MonocleButtonBar`, sealed: no extra members) has six `BasicButton` clips and no spare. We create a `BasicButton` (instance name `ORM_Panel` / `ORM_Mini` / `ORM_Cycle`)
+- **Scanner hint buttons** (and the map's three entries): the scanner's bar (`ButtonBar_mc`, class `MonocleButtonBar`, sealed: no extra members) has six `BasicButton` clips and no spare. We create a `BasicButton` (instance name `ORM_Panel` / `ORM_Mini` / `ORM_Cycle`)
   and a `Shared.Components.ButtonControls.ButtonData.ButtonBaseData`, call the bar's `addChild` and `AddButtonWithData`, then `RefreshButtons`. The game rebuilds its button list whenever the target changes
   (`UpdateButtonData`), which drops ours from the bar's manager: `MyButtonManager.NumButtons` is read every frame and our clips are registered again when it differs from what we left. Their key-caps are set from the bindings
   and the PC / console cap is chosen by the last input device.
@@ -206,27 +206,32 @@ Read-only helpers run with Node; they read the user's own Starfield install and 
 Edit `Documents\My Games\Starfield\SFSE\OutpostResourceMap\settings.ini` and restart the game to configure the displayed rings:
 
 ```ini
-miniMapInnerRing=-1
-miniMapOuterRing=250
-overlayInnerRing=-1
-overlayOuterRing=250
+miniMapInnerRing=0
+miniMapOuterRing=-1
+overlayInnerRing=0
+overlayOuterRing=-1
 miniMapZoom=-1
 ```
 
-Ring values accept positive finite metres or -1. Inner -1 means the verified vanilla 150m baseline.
-Outer -1 attempts a native read of OutpostBuildAreaRadius (AVIF 0x63FC5) from the loaded OutpostBeaconActivator
-base record (0x2C60E9), including loaded overrides, without placing an outpost. If unavailable, outer -1 uses 250m and stays yellow.
-A successful read makes any matching display radius green; different radii are yellow. Green is drawn last when rings overlap.
-With a live value of 250m, inner -1 is 150m yellow and outer -1 is 250m green. With a live value of 150m,
-inner -1 is green and a manually set 250m outer ring is yellow. On read failure all rings are yellow: no live match is claimed.
-Invalid settings retain the default or previous valid value. WorkshopRestrictedBuildRadius (AVIF 0x6CA31 / WRBR) is not used.
-The log reports the read result or fallback reason and each ring's configured value, resolved radius, source, and color when they change.
-This reads the loaded base record, not reference-specific modifiers on a placed beacon. Curve-backed properties are unsupported.
+New installs use one green ring at the loaded outpost radius on each map. Existing INI values take precedence.
+For either ring, use 0 to hide it, -1 for the live radius, or a positive distance in metres.
+The plugin reads OutpostBuildAreaRadius (0x63FC5) from OutpostBeaconActivator (0x2C60E9), including loaded overrides.
+A matching radius is green. Other radii are yellow. If the read fails, automatic rings use 250 m in yellow.
+This reads the base record only. Placed-beacon modifiers and curve-backed values are unsupported.
 
-Both maps show inner and outer rings around the candidate build point: the player on the mini map, the cursor-ground point on the Surface Map
-(map centre when unavailable). Surface Map rings and their centre marker share one flat plane at the map target height; terrain does not warp them.
-These settings affect displayed rings only; the resource scan/panel and "Build at the +" summary still use 150m.
-With miniMapZoom=-1 or the key omitted, the minimap half-width is the resolved outer minimap ring plus 100m, capped at 600m. The default 250m ring gives a 350m half-width (700m across). A saved numeric zoom takes precedence.
+For example, set overlayInnerRing=150 and overlayOuterRing=400 for two Surface Map rings.
+The player panel follows the mini map settings. Build at the + follows the selected Surface Map point.
+Each report uses the smaller disk first. A resource found in both zones appears once, with its inner coverage.
+Only resources found exclusively between the circles appear below the Outer Radius divider.
+Percentages use the sampled part of each zone separately. A partial scan may change these results.
+Equal radii count once. Two zeros hide both rings and disable the corresponding area report.
+The scanner estimates coverage at sample points. Very large radii use wider spacing to bound work.
+The Surface Map uses the fine resource grid where available and the coarse grid elsewhere.
+
+The mini map is centered on the player. With miniMapZoom=-1 its half-width follows the largest enabled
+radius plus 100 m, capped at 600 m. A saved numeric zoom takes precedence.
+Surface Map rings follow validated terrain at a fixed horizontal distance from the cursor or map center.
+Short gaps are interpolated. With insufficient data, the whole affected ring stays flat.
 The settings save path preserves all five values when visibility or zoom changes. Key bindings remain in `controls.ini`.
 
 ## Resolution diagnostics and transient depth candidates
@@ -244,7 +249,7 @@ The settings save path preserves all five values when visibility or zoom changes
 - Source: https://github.com/Starfield-Reverse-Engineering/CommonLibSF/tree/9caec209f0a3662dbaa94baeeadc37b6aba7a42b/include/RE
 - The property component is located through the MSVC x64 RTTI base-class descriptors, rather than the stale TESObjectACTI field-offset comments. Reads validate returned form IDs/classes, non-virtual component metadata, array bounds, the exact AVIF pointer, no curve, a unique entry and a positive finite float. Faults fail closed.
 - xEdit's Starfield PRPS definition documents Actor Value, Value and optional Curve Table: https://github.com/TES5Edit/TES5Edit/blob/dev-4.1.5/Core/wbDefinitionsSF1.pas
-- Reads run every two seconds on the existing game-thread task; render code consumes a mutex-protected snapshot. Without a task tick, rendering keeps the explicit unavailable fallback. The 150m resource scan is unchanged.
+- Reads run every two seconds on the existing game-thread task; render code consumes a mutex-protected snapshot. Without a task tick, rendering keeps the explicit unavailable fallback. The area reports now follow the enabled radii.
 - The initial native reader built successfully, but the 12:11:48 user log reported a guarded read fault and both rings stayed yellow. Review identified the incompatible format-2 lookup ID; the corrected format-5 mapping requires a new runtime validation. Fault logs now identify the read stage. No automated tests were added or run.
 
 ### User runtime observation, 2026-12-13
@@ -274,7 +279,7 @@ The settings save path preserves all five values when visibility or zoom changes
 - Release builds passed; no automated tests added or run.
 ## Native colors, biome membership and geographic estimates
 
-The implemented paths, verified record layouts, Address Library IDs, ownership rules and runtime evidence are consolidated in [BIOME_RESEARCH.md](BIOME_RESEARCH.md). Player coordinates and biome snapshots poll once per second. With coordinates enabled, changes to the selected point also queue an update on the next game tick. Successful biome membership is cached on the native 100m grid within the existing planet/worldcell coordinate generation; projection changes reuse it. New optional features and VerboseLogs default off, while XYZ remains visible with its map.
+The implemented paths, verified record layouts, Address Library IDs, ownership rules and runtime evidence are consolidated in [BIOME_RESEARCH.md](BIOME_RESEARCH.md). Player coordinates and biome snapshots poll once per second. With coordinates enabled, changes to the selected point also queue an update on the next game tick. Successful biome membership is cached on the native 100m grid within the existing planet/worldcell coordinate generation; projection changes reuse it. Native colors default on. Biome tint, geographic display and VerboseLogs default off. XYZ remains visible with its map.
 
 Native resource colors use the verified 1.16.244 normalized floats at BGSResource+0xE0, not the older CommonLib +0xD8 layout. Biome tints use CNAM, black-to-BMC1 fallback and collision-to-BMC3 fallback, at approximately 25% opacity. Estimated lat/lon uses checked same-face POI controls and the native nonlinear projection, with cached spherical grid interpolation as fallback. Every native helper is version/RVA gated; no guessed offsets or hardcoded planetary radius are introduced.
 
@@ -285,7 +290,20 @@ Native resource colors use the verified 1.16.244 normalized floats at BGSResourc
 - Back off failed capture object creation for one second; discard an unsuccessfully closed command list before retrying. Hot-reload handoff transfers only non-retired tracked textures and releases excluded references.
 - Failed settings saves retain dirty state but retry no more often than every five seconds. Shared virtual keys are consumed once per frame, then the same press count is offered to every bound action. Verbose scanner/menu observation runs before the hidden-view gate, under the existing exception protection.
 - Geographic fallback retains only the active player/selected stencils after each coordinate update (at most eight functional nodes, ten with verbose raw-point probes; at most twenty during replacement). Biome rendering probes only visible 100m grid keys, including partially visible boundary cells; it does not traverse the entire accumulated membership cache per frame.
-- RGBA8 UNORM outputs can reuse a fenced GPU buffer of terrain quads at Present. This path applies card and prompt exclusions before upload. The experimental pre-UI route uses a separate unfiltered batch on the verified output. A batch can only be recorded on its intended route. Present batching still needs in-game verification.
+- RGBA8 UNORM outputs can reuse a fenced GPU buffer of terrain quads at Present. This path applies card and prompt exclusions before upload. The normal pre-UI route uses an unfiltered batch for matching single-sample RGBA8 targets independently of logging. A batch can only be recorded on its intended route. Present batching still needs in-game verification.
 - The Surface Map retains visible cells across depth-only reprojections. The verbose redraw summary counts cell refresh requests separately from geometry rebuild requests. The cursor ray cache also tracks depth publication. Flat rings reuse projected points while the camera, centre and radii stay fixed.
 
 The same depth corrections are prepared independently on local branch review-fixes-pr6, with plugin version 1.0.1 to satisfy the version workflow. This feature branch includes that history and targets version 1.2.0. PR6's current description already explicitly authorizes the loaded-radius outer sentinel and 250m yellow fallback. Neither review thread state nor remote branch heads are changed by the local preparation.
+
+## Rendering and report cache maintenance
+
+- The guarded native movie pass consumes previously published terrain. Four missed presentations trigger filtered Present fallback. Keep UI exclusions out of the common geometry builder. Verify the native pass on additional output sizes before claiming support.
+- Reuse cells across small camera moves with padded world bounds. Check level of detail, stride, generation, scan changes, clipping and palette. Heights belong to the retained cell list and terrain revision. Screen depth remains camera-specific.
+- The mini map caches cells separately from rotation. The player panel copies only new snapshots. Area summaries cache both sorted radii, center, generation, palette and scan revision. Keep the per-zone denominators separate.
+- Coordinate calibration is driven by display demand. Diagnostic probes must never supply additional production anchors. The existing map bar owns Cycle, Biomes and Lat/Lon. Only the palette hint belongs in the information panel.
+
+## PR #8 runtime observations
+
+- Starfield 1.16.244 at 5120x1440 SDR with VerboseLogs=0 recorded 24,404 terrain quads in one pre-UI draw. The coarse pass completed before the fine pass. The player report sampled 3,069 positions through 250 m and separated primary Lead from outer-only Alkanes with a live 150 m beacon radius.
+- The map manager registered 18 buttons. The previous 16-entry order guard skipped reordering. Registration checks and sorting now share a 32-entry bound with fixed-address references. Verify final Back placement and input in game. The run predates this order fix.
+- One 6.7 ms menu frame coincided with initial registration. The user reported responsive interaction. No sustained FPS benchmark was recorded.

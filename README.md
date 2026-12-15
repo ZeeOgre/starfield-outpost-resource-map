@@ -6,7 +6,7 @@ stand could extract, and shows nearby resources on a mini map.
 
 ## Features
 - **Surface Map overlay** - open the Surface Map and see the resources drawn directly on the terrain, one color per resource.
-  A legend shows the nearest of each, and two configurable radius rings follow your cursor.
+  A legend shows the nearest of each, and a terrain-following ring marks the outpost radius. A second ring is optional.
 - **Outpost Resources panel** - the resources within beacon range of where you stand, and how much of the area each covers.
 - **Mini map** - nearby resources around you, with a legend of the nearest of each. It turns with your view in first person, third person and vehicles.
 
@@ -34,8 +34,10 @@ stand could extract, and shows nearby resources on a mini map.
 
 The triggers also fire your weapons in the game, so they only act while the scanner is open. The mod does not take any button away from the game.
 
-The scanner and the Surface Map show these keys in the game's own button bars (OUTPOST PANEL, MINI MAP, CYCLE RESOURCES), and the Surface Map has the game-style
-RESOURCES button on its info panel: hold it with the mouse (or `LB`) to switch the resource squares. They follow the keys you set.
+The scanner keeps its native panel, mini map and resource cycle buttons. The Surface Map uses the existing
+bottom-right controls for CYCLE RESOURCES, BIOMES and LAT/LON. Click them or use the configured keys.
+Hold RESOURCES on the planet card to toggle the overlay. The only shortcut shown in the information
+panel is the palette toggle (F5 by default).
 
 These are the defaults. To change a key, edit `Documents\My Games\Starfield\SFSE\OutpostResourceMap\controls.ini` (created the first time the game runs)
 and restart the game. A key is `F1`-`F24`, a letter or digit, `Num0`-`Num9`, `Num+`, `Num-`, `Num*`, `Num/`, `Num.`, a named key such as `Insert` or `PageUp`,
@@ -53,39 +55,44 @@ Edit `Documents\My Games\Starfield\SFSE\OutpostResourceMap\settings.ini` and res
 panel=0
 miniMap=0
 surfaceMap=1
-miniMapInnerRing=-1
-miniMapOuterRing=250
-overlayInnerRing=-1
-overlayOuterRing=250
+miniMapInnerRing=0
+miniMapOuterRing=-1
+overlayInnerRing=0
+overlayOuterRing=-1
 miniMapZoom=-1
 VerboseLogs=0
-UseGameResourceColors=0
+UseGameResourceColors=1
 biomeOverlay=0
 mapCoordinates=0
 coordinateFormat=radians
 ```
 
-Ring values accept positive finite metres or -1. Inner -1 means the verified vanilla 150m baseline.
-Outer -1 attempts a native read of OutpostBuildAreaRadius (AVIF 0x63FC5) from the loaded OutpostBeaconActivator
-base record (0x2C60E9), including loaded overrides, without placing an outpost. If unavailable, outer -1 uses 250m and stays yellow.
-A successful read makes any matching display radius green; different radii are yellow. Green is drawn last when rings overlap.
-With a live value of 250m, inner -1 is 150m yellow and outer -1 is 250m green. With a live value of 150m,
-inner -1 is green and a manually set 250m outer ring is yellow. On read failure all rings are yellow: no live match is claimed.
-Invalid settings retain the default or previous valid value. WorkshopRestrictedBuildRadius (AVIF 0x6CA31 / WRBR) is not used.
-The log reports the read result or fallback reason and each ring's configured value, resolved radius, source, and color when they change.
-This reads the loaded base record, not reference-specific modifiers on a placed beacon. Curve-backed properties are unsupported.
+New installs use one green ring at the loaded outpost radius on each map. Existing INI values take precedence.
+For either ring, use 0 to hide it, -1 for the live radius, or a positive distance in metres.
+The plugin reads OutpostBuildAreaRadius (0x63FC5) from OutpostBeaconActivator (0x2C60E9), including loaded overrides.
+A matching radius is green. Other radii are yellow. If the read fails, automatic rings use 250 m in yellow.
+This reads the base record only. Placed-beacon modifiers and curve-backed values are unsupported.
 
-Both maps show inner and outer rings around the candidate build point: the player on the mini map, the cursor-ground point on the Surface Map
-(map centre when unavailable). Surface Map rings and their centre marker share one flat plane at the map target height; terrain does not warp them.
-These settings affect displayed rings only; the resource scan/panel and "Build at the +" summary still use 150m.
-With miniMapZoom=-1 or the key omitted, the minimap half-width is the resolved outer minimap ring plus 100m, capped at 600m. The default 250m ring gives a 350m half-width (700m across). A saved numeric zoom takes precedence.
+For example, set overlayInnerRing=150 and overlayOuterRing=400 for two Surface Map rings.
+The player panel follows the mini map settings. Build at the + follows the selected Surface Map point.
+Each report uses the smaller disk first. A resource found in both zones appears once, with its inner coverage.
+Only resources found exclusively between the circles appear below the Outer Radius divider.
+Percentages use the sampled part of each zone separately. A partial scan may change these results.
+Equal radii count once. Two zeros hide both rings and disable the corresponding area report.
+The scanner estimates coverage at sample points. Very large radii use wider spacing to bound work.
+The Surface Map uses the fine resource grid where available and the coarse grid elsewhere.
+
+The mini map is centered on the player. With miniMapZoom=-1 its half-width follows the largest enabled
+radius plus 100 m, capped at 600 m. A saved numeric zoom takes precedence.
+Surface Map rings follow validated terrain at a fixed horizontal distance from the cursor or map center.
+Short gaps are interpolated. With insufficient data, the whole affected ring stays flat.
 The settings save path preserves all listed values when visibility or zoom changes. Key bindings remain in `controls.ini`.
 
 ## Biomes, colors and coordinates
 
-Press F5 to switch resource colors on both maps and their legends. `UseGameResourceColors=0` keeps the plugin palette; `1` reads the loaded resource records, including overrides. An unreadable or invalid native color falls back to the plugin color for that resource. Switching palettes reuses existing resource samples.
+New installs use game colors. Press F5 to switch resource colors on both maps and their legends. `UseGameResourceColors=0` keeps the plugin palette; `1` reads the loaded resource records, including overrides. An unreadable or invalid native color falls back to the plugin color for that resource. Switching palettes reuses existing resource samples.
 
-F3 toggles the biome layer (`biomeOverlay=0` by default). It draws native biome colors at approximately 25% opacity underneath resource squares. Main Color is used unless it is black, in which case Surface Color 1 is used. A collision with an already assigned biome color tries Rock Tint; assignments stay stable for the current worldcell. Unknown squares remain untinted. The current-player biome name appears below the mini map and near the bottom of the Surface Map.
+F3 toggles the biome layer (`biomeOverlay=0` by default). It draws native biome colors at approximately 25% opacity underneath resource squares. Main Color is used unless it is black, in which case Surface Color 1 is used. A collision with an already assigned biome color tries Rock Tint; assignments stay stable for the current worldcell. Unknown squares remain untinted. The current-player biome name appears below the mini map and in the upper-right Surface Map panel. F3 also shows swatches for visible biomes there.
 
 Biome membership is cached on the native 100m grid while resources are sampled. Reopening, panning, zooming and moving between sublocations reuse recent results. The cache holds up to 65,536 cells and protects the current view when distant samples replace older entries. Planet, loading and coordinate-origin changes invalidate it. The point lookup is enabled only after matching the native player-biome result and parent-cell grid.
 
@@ -99,7 +106,7 @@ Native colors, spatial biome lookup and the new coordinate helpers are verified 
 
 ## Diagnostics and configuration
 
-`VerboseLogs=0` is the default, including when the key is absent. Set `VerboseLogs=1` in `settings.ini` and restart to enable detailed depth probes, redraw/visibility traces, scanner and biome snapshots, native color reads, POI references and coordinate calibration/cache diagnostics. Radians use nine decimal places in verbose logs. Disabled mode skips optional diagnostic formatting and file writes; functional capture, retries and enabled coordinate features still run. Essential startup, resize, accepted-depth and failure messages remain logged in `Documents\My Games\Starfield\SFSE\Logs\OutpostResourceMap.log`.
+`VerboseLogs=0` is the default, including when the key is absent. Set `VerboseLogs=1` in `settings.ini` and restart to enable detailed depth probes, redraw/visibility traces, scanner and biome snapshots, native color reads, POI references and coordinate calibration/cache diagnostics when coordinates are enabled. Radians use nine decimal places in verbose logs. Disabled mode skips optional diagnostic formatting and file writes; functional capture, retries and enabled coordinate features still run. Essential startup, resize, accepted-depth and failure messages remain logged in `Documents\My Games\Starfield\SFSE\Logs\OutpostResourceMap.log`.
 
 Depth capture prefers observed full-size/padded output textures, then standard half-size candidates and validated fallbacks. Retired resource batches are excluded; untried candidates precede cooldown retries. Actual swapchain/texture dimensions remain authoritative for projection and readback. Diagnostics label observed 3840x1440, 5120x1440, 3840x2160 and 5120x2160 modes; a preset label does not imply runtime testing. Fullscreen 5120x1440 and nonstandard windowed captures were observed working after repeated opens and zoom/scroll. 6K/8K presets remain unverified.
 
@@ -211,7 +218,17 @@ to Nexus Mods without a GitHub release, whatever the version is.
 
 ### Surface Map render order
 
-On Starfield 1.16.244, the experimental pre-UI terrain draw is enabled with VerboseLogs=1 at a matching 5120x1440 SDR output. On Eridani III the planet card and POI icons appeared above the biome and resource colors. Other configurations draw at Present and exclude the planet card and active prompt.
+On Starfield 1.16.244, the plugin tries to draw biome and resource colors before the native UI on matching
+single-sample RGBA8 UNORM outputs. This lets the game draw cards, POIs and controls above the terrain.
+VerboseLogs only controls diagnostics. At 5120x1440 SDR, the native pass recorded terrain with logging both
+enabled and disabled. Other resolutions still need in-game validation. If the native pass is unavailable
+or repeatedly misses, the Present fallback protects the card, prompt and lower controls. POI overlap
+can still occur in that fallback.
+
+The map displays coarse 32 m cells before refining to 8 m where needed. Initial scans and late-loading
+resources can briefly increase work. Stationary views reuse geometry. Camera movement reprojects
+cached world cells and heights while the view stays within the cached bounds. The mini map reuses
+its cells and projected corners until movement, rotation, zoom or underlying data changes.
 
 Both paths reuse unchanged terrain in a single instanced draw on RGBA8 UNORM output. Other formats and unavailable GPU batches fall back to ImGui. The new Present batching path still needs in-game verification.
 
