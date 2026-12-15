@@ -1723,7 +1723,6 @@ namespace rs
 		// other modules share it, and the caller owns its lifetime).
 		void* created[4]{};
 		int createdCount = 0;
-		bool anyEnabled = false;
 		auto createHook = [&](void* target, void* detour, void** original) {
 			if (MH_CreateHook(target, detour, original) != MH_OK) return false;
 			created[createdCount++] = target;
@@ -1768,19 +1767,28 @@ namespace rs
 			bool enabled = true;
 			for (int i = 0; i < createdCount && enabled; ++i) {
 				enabled = MH_EnableHook(created[i]) == MH_OK;
-				anyEnabled |= enabled;
 			}
 			if (!enabled) break;
 			ok = true;
 		} while (false);
 
 		if (!ok) {
-			// Unwind: disable and remove what was created so a retry (or the unload that follows) starts from nothing.
-			for (int i = 0; i < createdCount; ++i) { MH_DisableHook(created[i]); MH_RemoveHook(created[i]); }
-			if (anyEnabled) {   // a thread may be inside a detour that was live for a moment: let it leave before the trampolines go away
-				for (int waited = 0; g_inFlight.load() > 0 && waited < 250; ++waited) Sleep(2);
+			// Unwind in this order, because removing a hook frees its trampoline and a thread that is still inside a detour returns through it:
+			// (1) disable every hook this function created, so no new call enters a detour; (2) wait until no thread is inside one (three quiet checks
+			// in a row, up to about half a second); (3) only then remove the hooks and clear the original-function pointers. If a detour is still
+			// running after the wait, the hooks stay (disabled) and the pointers stay valid: a leaked trampoline is harmless, a freed one is a crash.
+			for (int i = 0; i < createdCount; ++i) MH_DisableHook(created[i]);
+			bool quiet = false;
+			for (int waited = 0, quietChecks = 0; waited < 250 && !quiet; ++waited) {
+				if (g_inFlight.load(std::memory_order_acquire) == 0) { if (++quietChecks >= 3) { quiet = true; break; } } else quietChecks = 0;
+				Sleep(2);
 			}
-			oPresent = nullptr; oResize = nullptr; oExec = nullptr; originalComposite = nullptr;
+			if (quiet) {
+				for (int i = 0; i < createdCount; ++i) MH_RemoveHook(created[i]);
+				oPresent = nullptr; oResize = nullptr; oExec = nullptr; originalComposite = nullptr;
+			} else {
+				Log("overlay: hook cleanup incomplete: a detour is still running, so the disabled hooks and their trampolines are kept");
+			}
 		}
 
 		if (sc1) sc1->Release();

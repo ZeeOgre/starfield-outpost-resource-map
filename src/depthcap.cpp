@@ -257,7 +257,7 @@ namespace rs
 		DWORD                      g_lastSubmit = 0;
 		DWORD                      g_lastSetupFailure = 0;
 		bool                       g_setupFailed = false;
-		DWORD                      g_sinceOpen = 0;             // ms since the Surface Map was opened (see DepthTick)
+		std::atomic<DWORD>         g_sinceOpen{ 0 };            // ms since the Surface Map was opened (see DepthTick); written by the render thread, read by the depth worker too
 		D3D12_PLACED_SUBRESOURCE_FOOTPRINT g_pfp{};
 		UINT                       g_prows = 0;
 		UINT64                     g_pw = 0; UINT g_ph = 0;
@@ -802,7 +802,7 @@ namespace rs
 			g_retryAt.clear();
 		}
 		lastCall = t;
-		g_sinceOpen = t - opened;
+		g_sinceOpen.store(t - opened, std::memory_order_relaxed);
 		const unsigned session = g_session.load();
 
 		// 1. finished readback? hand it to the worker. A timeout only reports; it never resets in-flight resources.
@@ -869,7 +869,7 @@ namespace rs
 			static DWORD lastScheduleLog = 0;
 			if (!lastScheduleLog || now - lastScheduleLog >= 5000) {
 				lastScheduleLog = now;
-				RS_VERBOSE_LOG("depth schedule: reason=%s elapsed=%lums idleGap=%lums mapAge=%lums selected=%d moved=%d targetDelta=(%.6g,%.6g,%.6g) cameraDelta=(%.6g,%.6g,%.6g) distanceDelta=%.6g", !haveSel ? "initialization-or-reacquisition" : moved ? "movement" : "scheduled-stationary-refresh", now - g_lastSubmit, idleGap, g_sinceOpen, haveSel, moved, cam.tx-g_lastCam.tx, cam.ty-g_lastCam.ty, cam.tz-g_lastCam.tz, cam.px-g_lastCam.px, cam.py-g_lastCam.py, cam.pz-g_lastCam.pz, cam.dist-g_lastCam.dist);
+				RS_VERBOSE_LOG("depth schedule: reason=%s elapsed=%lums idleGap=%lums mapAge=%lums selected=%d moved=%d targetDelta=(%.6g,%.6g,%.6g) cameraDelta=(%.6g,%.6g,%.6g) distanceDelta=%.6g", !haveSel ? "initialization-or-reacquisition" : moved ? "movement" : "scheduled-stationary-refresh", now - g_lastSubmit, idleGap, g_sinceOpen.load(), haveSel, moved, cam.tx-g_lastCam.tx, cam.ty-g_lastCam.ty, cam.tz-g_lastCam.tz, cam.px-g_lastCam.px, cam.py-g_lastCam.py, cam.pz-g_lastCam.pz, cam.dist-g_lastCam.dist);
 			}
 		}
 
