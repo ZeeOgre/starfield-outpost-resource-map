@@ -10,6 +10,8 @@ namespace rs
 	bool InstallDepthTracking();
 	// Retire pre-resize candidates without releasing any pending GPU-copy reference.
 	void DepthBeginResize();
+	// End a map session without losing validated same-world terrain.
+	void DepthClose();
 
 	// Call once per frame while the Surface Map overlay is drawn (render thread). Reads the scene depth buffer back asynchronously;
 	// a worker thread turns it into a terrain height grid that is kept while the game runs. W/H = output size in pixels.
@@ -31,7 +33,7 @@ namespace rs
 
 	// The newest depth capture; DepthHidden tells whether a world point is behind the terrain in that capture (so it should not be drawn).
 	struct DepthView;
-	std::shared_ptr<const DepthView> DepthViewLatest();
+	std::shared_ptr<const DepthView> DepthViewLatest(const SMCamera& cam);
 	bool DepthHidden(const DepthView& v, float x, float y, float z);
 
 	// The terrain height at x,y as that depth capture sees it (bisection within +/- range of zGuess); false when it cannot tell.

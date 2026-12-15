@@ -746,6 +746,7 @@ namespace rs
 				SMCamera cam;
 				const bool cameraOK = smOpen && (g_smEnabled || VerboseLogsEnabled()) && GetSurfaceMapCamera(cam);
 				g_smActive = g_smEnabled && smOpen && cameraOK;
+				if (!g_smActive) DepthClose();
 				static int lastState = -1;
 				const int state = (smOpen ? 1 : 0) | (cameraOK ? 2 : 0) | (g_smEnabled ? 4 : 0) | (g_menuBlocksMap ? 8 : 0);
 				if (state != lastState) { RS_VERBOSE_LOG("surface visibility: open=%d camera=%d enabled=%d menuBlocked=%d", smOpen, cameraOK, g_smEnabled.load() ? 1 : 0, g_menuBlocksMap.load() ? 1 : 0); lastState = state; }
@@ -996,7 +997,7 @@ namespace rs
 				DWORD built = 0;
 			} s_key;
 
-			const std::shared_ptr<const DepthView> depth = DepthViewLatest();   // the newest depth capture: squares under the ground or behind a ridge are not drawn
+			const std::shared_ptr<const DepthView> depth = DepthViewLatest(cam);   // the newest depth capture: squares under the ground or behind a ridge are not drawn
 			const int mapGeneration = MapGeneration();
 			const long long rev = MapRevision();
 			const DWORD tickNow = GetTickCount();
@@ -1469,6 +1470,7 @@ namespace rs
 					const Keys& k = GetKeys();
 					int act[kPadActionCount];   // presses since the last frame (keyboard and, where it is allowed, controller)
 					const bool smOpenNow = SurfaceMapOpen();
+					if (!smOpenNow || !g_smEnabled) DepthClose(); // DrawUI can be skipped when all views are hidden
 					const bool padGameplay = k.pad.enabled && !smOpenNow && !g_menuBlocksGame && (g_scannerActive || !k.pad.requireScanner);   // LT / RT also fire weapons: only while scanning
 					for (int i = 0; i < kPadActionCount; ++i) {
 						act[i] = g_actKey[i].exchange(0);
