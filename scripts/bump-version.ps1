@@ -2,7 +2,7 @@
 .SYNOPSIS
   Sets the plugin version, which is written in one place: the VERSION file at the repository root.
 .DESCRIPTION
-  VERSION holds one line, a.b.c. Everything else reads it: CMake compiles it into the plugin (src\version.h), package.ps1 names the zip from it, and the pull request version check,
+  VERSION holds one line, a.b.c. Everything else reads it: CMake compiles it into the plugin (src\version.h), .github/scripts/package.sh names the zip from it, and the pull request version check,
   the release workflow and the release notes check read it in GitHub. No other file repeats the number.
   Give the new version with -Version 1.2.0, or let -Bump major|minor|patch count up from the current one. A version that is not higher than the current one is refused (the pull
   request version check would fail on it) unless -Force is given. -Check prints the current version and checks that VERSION is well formed. Use -WhatIf to see what would change.

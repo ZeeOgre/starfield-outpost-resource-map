@@ -191,8 +191,11 @@ The game folder is found from Steam; pass `-GameDir <folder>` or set `STARFIELD_
 From the repo folder, run:
 
 ```
-powershell -ExecutionPolicy Bypass -File package.ps1
+bash .github/scripts/package.sh
 ```
+
+The script runs in bash (Git Bash, which comes with Git for Windows). `--version 1.2.0` only renames the zip (the plugin's version is the one in `VERSION`), and `--deps <folder>` says where the `deps` folder is.
+It checks the zip afterwards: forward-slash entry names and the expected files, so a broken archive fails the build.
 
 This builds the plugin and creates **`dist/OutpostResourceMap-<version>.zip`**. The zip contains:
 
@@ -207,7 +210,7 @@ README.txt                               <- short player instructions (edit rele
 What to do with it:
 - **Install it yourself:** extract the zip into your Starfield folder (or install it with a mod manager) and start the game with `sfse_loader.exe`.
 - **Publish it:** upload the zip as the main file on the mod's Nexus Mods page, or attach it to a GitHub release. Players install it the same way.
-- **Version number:** it is written once, in the `VERSION` file at the repository root (`scripts\bump-version.ps1` edits it). CMake compiles it into the plugin and `package.ps1` names the zip from it; the `-Version` option only renames the zip.
+- **Version number:** it is written once, in the `VERSION` file at the repository root (`scripts\bump-version.ps1` edits it). CMake compiles it into the plugin and `.github/scripts/package.sh` names the zip from it; the `--version` option only renames the zip.
 
 ### Automatic releases
 The workflow in `.github/workflows/release.yml` does this on GitHub. Every time a branch is merged into `main` (or `master`), it

@@ -100,8 +100,8 @@ jobs:
           "tag=$tag" >> $env:GITHUB_OUTPUT
 
       - name: Build and package
-        shell: pwsh
-        run: ./package.ps1 -Version "${{ steps.ver.outputs.version }}"
+        shell: bash
+        run: bash .github/scripts/package.sh --version "${{ steps.ver.outputs.version }}"
 
       - name: Get the release notes
         uses: actions/download-artifact@v8

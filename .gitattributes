@@ -1,0 +1,2 @@
+# Shell scripts run in bash (Git Bash on Windows, Linux on GitHub Actions) and must have LF line endings, whatever core.autocrlf says.
+*.sh text eol=lf

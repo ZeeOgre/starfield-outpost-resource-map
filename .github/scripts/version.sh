@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The plugin version lives in one file: VERSION at the repository root (a.b.c, one line). CMake turns it into the version compiled into the plugin, package.ps1 names the zip
+# The plugin version lives in one file: VERSION at the repository root (a.b.c, one line). CMake turns it into the version compiled into the plugin, package.sh names the zip
 # from it, and the workflows and checks read it with the helpers below. Source this file: . .github/scripts/version.sh
 #
 # version_at REV   prints a.b.c as of a git revision (a commit, a branch, origin/main ...), or nothing when it cannot be found.

@@ -16,7 +16,7 @@ the failure that section exists to catch ("Seen before"), so you know what a reg
 | `src/scaleform.*`, `src/menuui.cpp`, hooks, anything that calls into a game menu | 3, 4, 5 (all of them, plus 6 if the controller code is touched) |
 | `src/gamepad.*`, controller keys in `src/keybinds.*` | 6, 7 |
 | the squares, panel, mini map, map scanning (`src/overlay.cpp`, `src/resources.cpp`, `src/surfacemap.cpp`, `src/depthcap.cpp`) | 3, 8 |
-| `package.ps1`, `release/`, workflows, README | 9 |
+| `.github/scripts/package.sh`, `release/`, workflows, README | 9 |
 
 ## 0. Setup
 
