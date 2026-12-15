@@ -404,19 +404,19 @@ namespace rs
 			}
 			static std::uintptr_t s_signature = 0; static bool s_haveSignature = false;
 			if (s_haveSignature && signature == s_signature) return;
-			bool game = false, map = false, scanner = false;
+			bool game = false, map = false, scanner = false, allNamed = true;
 			std::uintptr_t scannerMenu = 0;
 			std::string blockers;   // the menus that count as a prompt over the map (logged when they change, for bug reports)
 			for (unsigned i = 0; i < n; ++i) {
 				const std::uintptr_t m = menus[i]; char nm[96];
 				if (!m) continue;
-				addr::RttiNameOf(m, nm, sizeof(nm));
+				if (!addr::RttiNameOf(m, nm, sizeof(nm))) allNamed = false;
 				if (std::strcmp(nm, ".?AVMonocleMenu@@") == 0) { scanner = true; scannerMenu = m; }
 				if (NameIn(nm, { ".?AVHUDMenu@@", ".?AVHUDMessagesMenu@@", ".?AVMonocleMenu@@" })) continue;
 				game = true;
 				if (!NameIn(nm, { ".?AVStarMapMenu@StarMap@@", ".?AVCursorMenu@@" })) { map = true; blockers += nm; blockers += ' '; }
 			}
-			s_signature = signature; s_haveSignature = true;
+			if (allNamed) { s_signature = signature; s_haveSignature = true; }   // an unreadable class name is retried on the next poll, not cached
 			static bool scannerSeen = false, lastScanner = false;
 			if (!scannerSeen || scanner != lastScanner) {
 				ObserveHandscanner(scanner);
@@ -1676,17 +1676,18 @@ namespace rs
 
 	bool OverlayStop()
 	{
+		// The input poller touches no GPU resource, so stop it first: when the drain below fails this module stays loaded, and the next core
+		// must not leave a poller waking every 4 ms in it (one more per failed stop).
+		g_inputStop = true;
+		if (g_inputThread) { if (g_inputThread->joinable()) g_inputThread->join(); delete g_inputThread; g_inputThread = nullptr; }
+		PadStop();   // after the input thread, which polls the pad
 		if (g_init) {
-			// Drain the GPU before touching anything else: when that cannot be confirmed we return false with the input thread (hotkeys)
-			// and every resource still alive. The depth copy uses this same queue. A new, confirmed signal
-			// covers even a copy whose own Signal failed after submission.
+			// Drain the GPU before releasing anything else: when that cannot be confirmed we return false with every GPU resource still alive.
+			// The depth copy uses this same queue. A new, confirmed signal covers even a copy whose own Signal failed after submission.
 			if (!WaitIdle()) return false;
 			for (const auto& slot : terrainPool)
 				if (slot.busy || (slot.value && !WaitFence(slot.fence.Get(), slot.value))) return false;
 		}
-		g_inputStop = true;
-		if (g_inputThread) { if (g_inputThread->joinable()) g_inputThread->join(); delete g_inputThread; g_inputThread = nullptr; }
-		PadStop();   // after the input thread, which polls the pad
 		if (g_init) {
 			ImGui_ImplDX12_Shutdown();
 			ImGui_ImplWin32_Shutdown();

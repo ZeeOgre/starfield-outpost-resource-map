@@ -200,9 +200,9 @@ namespace rs::gfx
 				if (known) continue;
 			}
 			char name[96]{};
-			addr::RttiNameOf(menu, name, sizeof(name));
-			const bool match = std::strcmp(name, rttiName) == 0;
-			if (c && name[0]) {   // an unreadable name is not remembered
+			const bool named = addr::RttiNameOf(menu, name, sizeof(name));
+			const bool match = named && std::strcmp(name, rttiName) == 0;
+			if (c && named) {   // an unreadable name is not remembered
 				if (match) c->hit = vtable;
 				else if (c->nMiss < 48) c->miss[c->nMiss++] = vtable;
 			}

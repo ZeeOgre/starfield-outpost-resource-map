@@ -445,7 +445,7 @@ namespace rs
 			LogMarkerHandleReference(handle, xyz);
 			{
 				std::lock_guard lock(g_coordinateLock);
-				if (g_coordinateCalibration.checks > 0) break;
+				if (g_coordinateCalibration.generation == generation && g_coordinateCalibration.checks > 0) break;   // only this generation's calibration ends the scan
 			}
 		}
 	}
