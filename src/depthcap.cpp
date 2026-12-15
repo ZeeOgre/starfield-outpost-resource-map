@@ -193,13 +193,14 @@ namespace rs
 		std::atomic<int> g_gridGeneration{ -1 };
 		struct HChunk {
 			std::atomic<float> h[4096];
+			std::atomic<int> owner{ -1 };   // table slot this chunk holds heights for; -1 while it is being recycled. A reader checks it again after reading (see HGet)
 			void Clear() { for (auto& z : h) z.store(NAN, std::memory_order_relaxed); }
 			HChunk() { Clear(); }
 		};
 		std::atomic<HChunk*> g_htab[kTab * kTab];      // zero-initialised (static storage)
 		// Chunk ownership. Only the worker thread (the single writer) links, unlinks and recycles chunks; DepthStop touches them after the worker is
 		// joined. A chunk that leaves the table goes to the free list and is reused, never deleted before DepthStop, so a render-thread reader that
-		// already loaded the pointer reads stale or NaN-cleared heights at worst, never freed memory.
+		// already loaded the pointer never reads freed memory, and HGet drops a value read while the chunk was recycled for other coordinates (the owner tag).
 		std::vector<HChunk*> g_freeChunks;
 		int g_chunkTotal = 0;                          // chunks allocated (linked + free)
 
@@ -211,9 +212,10 @@ namespace rs
 			HChunk* p = slot.load(std::memory_order_acquire);
 			if (!p && create) {   // worker thread only
 				HChunk* n = nullptr;
-				if (!g_freeChunks.empty()) { n = g_freeChunks.back(); g_freeChunks.pop_back(); n->Clear(); }
+				if (!g_freeChunks.empty()) { n = g_freeChunks.back(); g_freeChunks.pop_back(); n->owner.store(-1, std::memory_order_seq_cst); n->Clear(); }
 				else if (g_chunkTotal < kMaxChunks) { n = new (std::nothrow) HChunk; if (n) ++g_chunkTotal; }
 				if (!n) return nullptr;   // at the ceiling: the cell is skipped
+				n->owner.store(static_cast<int>(&slot - g_htab), std::memory_order_seq_cst);
 				slot.store(n, std::memory_order_release);
 				p = n;
 			}
@@ -222,7 +224,13 @@ namespace rs
 		inline float HGet(int ix, int iy)
 		{
 			const HChunk* p = HChunkAt(ix, iy, false);
-			return p ? p->h[(ix & 63) + ((iy & 63) << 6)].load(std::memory_order_relaxed) : NAN;
+			if (!p) return NAN;
+			// The worker may recycle this chunk for other coordinates while we read it: the owner tag is -1 (or another slot) from before it clears until it is relinked,
+			// so a value is only trusted when the tag still names this cell's slot after the read.
+			const int slot = ((iy >> 6) + kTab / 2) * kTab + (ix >> 6) + kTab / 2;
+			if (p->owner.load(std::memory_order_seq_cst) != slot) return NAN;
+			const float v = p->h[(ix & 63) + ((iy & 63) << 6)].load(std::memory_order_seq_cst);
+			return p->owner.load(std::memory_order_seq_cst) == slot ? v : NAN;
 		}
 
 		// Make room for the next splat window: when few chunks are free, unlink those farthest from the target (never inside the window) and recycle them.

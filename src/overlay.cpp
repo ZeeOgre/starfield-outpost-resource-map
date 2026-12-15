@@ -113,7 +113,7 @@ namespace rs
 		float MiniMapHalfWidth()
 		{
 			const float r = ResolveRings(g_miniInner, g_miniOuter).Extent();
-			return g_zoomMini == -1.f ? std::clamp((r > 0 ? r : g_beaconRadius.metres) + 100.f, 60.f, 600.f) : g_zoomMini;
+			return g_zoomMini == -1.f ? std::clamp((r > 0 ? r : g_beaconRadius.metres) + 100.f, 50.f, 600.f) : g_zoomMini;
 		}
 		bool MatchesBeacon(float radius)
 		{
@@ -1596,8 +1596,8 @@ namespace rs
 						MapSetInterest(false, 0, 0, 0);
 					} else {
 						const bool zoomOk = g_miniVisible && !g_smActive;   // +/- only act on the mini map
-						for (int i = act[kPadZoomIn]; i > 0; --i) if (zoomOk) g_zoomMini = std::max(60.f, MiniMapHalfWidth() * 0.8f);        // zoom in
-						for (int i = act[kPadZoomOut]; i > 0; --i) if (zoomOk) g_zoomMini = std::min(600.f, MiniMapHalfWidth() * 1.25f);   // zoom out
+						for (int i = act[kPadZoomIn]; i > 0; --i) if (zoomOk) g_zoomMini = std::max(50.f, std::ceil(MiniMapHalfWidth() / 50.f - 0.001f) * 50.f - 50.f);        // zoom in: the next 50 m step below
+						for (int i = act[kPadZoomOut]; i > 0; --i) if (zoomOk) g_zoomMini = std::min(600.f, std::floor(MiniMapHalfWidth() / 50.f + 0.001f) * 50.f + 50.f);   // zoom out: the next 50 m step above
 						for (int i = act[kPadCycle]; i > 0; --i) MapCycleFilter();
 						if (!g_smActive && g_panelOn) Update(g_snap);   // only the outpost panel needs the snapshot
 						__try { Render(sc); } __except (EXCEPTION_EXECUTE_HANDLER) { g_failed = true; Log("overlay: exception while rendering, disabled"); }

@@ -71,7 +71,7 @@ Settings g_savedSettings;
 	template <float Settings::* M> bool ParseZoom(Settings& s, const std::string& v)
 	{
 		float z;
-		if (!ParseSettingNumber(v, z) || !(z == -1.f || (z >= 60.f && z <= 600.f))) return false;
+		if (!ParseSettingNumber(v, z) || !(z == -1.f || (z >= 50.f && z <= 600.f))) return false;
 		s.*M = z;
 		return true;
 	}

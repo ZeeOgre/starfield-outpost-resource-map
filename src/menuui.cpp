@@ -42,6 +42,7 @@ namespace rs
 #define ORM_BUTTON_DATA "Shared.Components.ButtonControls.ButtonData.ButtonBaseData"
 #define ORM_EVENT_DATA "Shared.Components.ButtonControls.ButtonData.UserEventData"
 
+		constexpr DWORD kPromptTextRefreshMs = 16;   // over a map prompt the game rewrites the Resources button's key cap itself: ours is written back every frame, only while the prompt is up
 		constexpr DWORD kTextRefreshMs = 250;   // the game rewrites button texts when it refreshes its panels and bars; texts cannot be read back, so ours are written again regularly
 		constexpr int kFaultLimit = 3;   // guarded calls that may fault before the feature stops for the session
 
@@ -719,6 +720,8 @@ namespace rs
 		if (!s.menu) { g_buttonLive = false; g_mapHover = 0; return; }
 		if (OverlayMapPromptOpen()) {   // a prompt is over the map (fast travel, the marker): the Resources button and clicks are left alone, but the game rebuilds its hint bar for the prompt: ours is kept in order
 			g_buttonLive = false; g_mapHover = 0;
+			// The prompt makes the game rewrite the panel texts too (our key cap F1 turns into its own R): write ours again every frame while it is up (a slower refresh shows the R), though the button is not live.
+			if (s.applied && now - s.tTexts >= kPromptTextRefreshMs) { s.tTexts = now; SetMapTexts(s.menu); }
 			ServiceBar(s.menu, kMapBar, g_mapBar);
 			return;
 		}
