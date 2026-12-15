@@ -8,6 +8,17 @@ changes since the last release; the `release-notes` skill points an interactive 
 Players of Starfield who installed the mod from Nexus Mods or GitHub. Most are not programmers. They want to know what changed *for them*: what they can now see or do,
 what was broken and now works, and anything they must do (a new setting, a new requirement). The same text is the GitHub release body and (in plain text) the Nexus changelog.
 
+## The one rule: only what changed since the previous release
+The note describes the difference between the previous release and this one, nothing else. The input shows the commits of a long-running branch, and a commit subject often says "Add ..."
+for something that only completes or fixes a feature the previous release already shipped.
+* The input has a section "What the previous release already did" and a list of setting and key names that already existed. Anything on those lists is not new. A change to such a thing
+  is a change or a fix ("The hold button on the controller no longer ..."), never "Added".
+* A feature that is new in this release is one bullet, however many commits built and polished it. A fix for a problem that only existed inside this release's own new code never shipped:
+  leave it out.
+* Commit subjects are history, not truth: a later commit can reverse an earlier one (a ring color was set to green in one commit and changed to white in a later one). Defaults, values and
+  behavior come from the current reference settings and the changes to the player-facing texts in the input, never from a commit subject alone.
+* When you cannot tell whether something is new, leave it out. A missing bullet is better than announcing something players already have.
+
 ## What goes in
 * New features and visible improvements, described by the result for the player ("Resources now fill in the far side of the Surface Map") and not by the code.
 * Fixes to things a player could see or feel (wrong squares, crashes, freezes, low frame rate, controls that did not work).
@@ -17,7 +28,7 @@ what was broken and now works, and anything they must do (a new setting, a new r
 * Known problems that still exist, when the changes make one worth warning about.
 
 ## What stays out
-* Refactoring, renaming, file splits, internal caches, logging, diagnostics, build and CI changes, documentation-only changes, dev-build-only features (the hot-reload log window).
+* Refactoring, renaming, file splits, internal caches, logging, diagnostics (including the `VerboseLogs` setting: it is for bug reports, not for players), build and CI changes, documentation-only changes, dev-build-only features (the hot-reload log window).
   If a refactor had a player-visible effect (faster, uses less memory) say that effect in one short line and nothing about how.
 * Commit hashes, file names, function names and PR numbers.
 * Anything you cannot find in the input. Never invent a feature, a number or a setting. If the input is thin, write a short note; do not pad it.

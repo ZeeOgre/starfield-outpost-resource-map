@@ -2,7 +2,8 @@
 .SYNOPSIS
   Writes the release note of the current version with AI and saves it as release-notes\<version>.md.
 .DESCRIPTION
-  Collects what changed since the last release (commit messages, changed files, new settings), puts it after the instructions in .ai\RELEASE-NOTES.md, and asks Claude
+  Collects what changed since the last release (commit messages, changed files, which settings and keys are new, and what the previous release already did, so shipped features are
+  not announced again), puts it after the instructions in .ai\RELEASE-NOTES.md, and asks Claude
   (the Claude Code command line, `claude -p`) to write the note. The result is checked with .github\scripts\check-release-notes.sh (needs bash: Git for Windows has it) and saved. Read it, edit it by hand if you
   like, and commit it with the version bump: a pull request cannot merge without it, and the release workflows publish it on GitHub and Nexus Mods.
   To change how the AI writes, edit .ai\RELEASE-NOTES.md (the style, what to leave out, examples). -Hint adds one-off advice for this release only.
@@ -51,7 +52,29 @@ function Limit([string]$Text, [int]$Max) { if ($Text.Length -le $Max) { $Text } 
 
 $log = (& git log --no-merges --date=short "--pretty=format:%h %ad %s%n%b%n--" "$Since..HEAD") -join "`n"
 $files = (& git diff --stat "$Since..HEAD" -- . ":(exclude)build*" ":(exclude)dist" ":(exclude)*.md" ":(exclude)release-notes") -join "`n"
-$settings = (& git diff "$Since..HEAD" -- release/settings.ini release/controls.ini) -join "`n"
+# Which setting and key names are new? A name is "existing" when the previous release already mentions it, as a whole word, anywhere in its source or docs. (A diff of the reference
+# ini files would show a whole file as new when it did not exist yet in the previous release, and the AI would announce every old key as an addition.)
+$keys = @()
+foreach ($f in "release/settings.ini", "release/controls.ini") {
+    $t = (& git show "HEAD:$f" 2>$null) -join "`n"
+    foreach ($m in [regex]::Matches($t, '(?m)^\s*;?\s*([A-Za-z_][A-Za-z0-9_]*)\s*=')) { $keys += $m.Groups[1].Value }
+}
+$newKeys = @(); $oldKeys = @()
+foreach ($k in ($keys | Select-Object -Unique)) {
+    & git grep -q -w -F -e $k $Since -- src release README.md 2>$null   # the name as a whole word
+    if ($LASTEXITCODE -eq 0) { $oldKeys += $k } else { $newKeys += $k }
+}
+
+# what the previous release already did (its Nexus page feature list and default keys): changes to these are fixes or changes, never additions
+$before = ""
+$page = (& git show "$($Since):release/nexus-page.md" 2>$null) -join "`n"
+$fm = [regex]::Match($page, '(?s)\[size=4\]\[b\]Main features.*?(?=\[size=4\]\[b\]Requirements)')
+if ($fm.Success) { $before = $fm.Value } else { $before = ((& git show "$($Since):README.md" 2>$null) | Select-Object -First 60) -join "`n" }
+# the final defaults: the reference files as they are now (an early commit can say a default is X and a later one change it to Y)
+$current = ""
+foreach ($f in "release/settings.ini", "release/controls.ini") { $current += "--- $f`n" + ((& git show "HEAD:$f" 2>$null) -join "`n") + "`n" }
+# the maintainers' own docs show what they consider new: the changes to the player-facing texts
+$docs = (& git diff "$Since..HEAD" -- release/README.txt release/nexus-page.md) -join "`n"
 if (-not $log.Trim()) { throw "There are no commits since ${Since}: nothing to write a note about." }
 
 # the previous note is the best example of the style that was published
@@ -76,8 +99,18 @@ $(Limit $log 30000)
 ## Files changed (summary)
 $(Limit $files 4000)
 
-## Changes to the reference settings files (new or changed settings)
-$(if ($settings) { Limit $settings 4000 } else { "(none)" })
+## What the previous release ($Since) already did - NOT new, whatever the commits say
+$(Limit $before 4000)
+
+## Settings and key names
+New since $($Since): $(if ($newKeys) { $newKeys -join ', ' } else { '(none)' })
+Already in $($Since) (never describe these as added): $(if ($oldKeys) { $oldKeys -join ', ' } else { '(none)' })
+
+## The reference settings as they are NOW (the defaults and values here are final; trust them over any commit subject)
+$(Limit $current 6000)
+
+## Changes to the player-facing texts (release README and Nexus page)
+$(if ($docs) { Limit $docs 5000 } else { '(none)' })
 "@
 
 if ($ShowPrompt) { $prompt; return }
