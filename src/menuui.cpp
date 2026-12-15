@@ -228,9 +228,24 @@ namespace rs
 			if (phase == PadSurfacePhase::Completed || s.padFinishing) return;   // the finish plays
 
 			const bool held = hold.Num("Held", 0) > 0.5;
+			// The mouse, read every frame (either button: they may be swapped). The low bit says a button went down since the last read, so a quick release and press between two frames is seen too.
+			const SHORT mouseLeft = GetAsyncKeyState(VK_LBUTTON), mouseRight = GetAsyncKeyState(VK_RBUTTON);
+			const bool mouseDown = ((mouseLeft | mouseRight) & 0x8000) != 0, mousePressed = ((mouseLeft | mouseRight) & 1) != 0;
+			// A new press after the toggle is a new hold, not the repeat of the one that just toggled: it must be able to arm again at once (release and press right away).
+			if (s.mouseWaitIdle && mousePressed) { s.mouseWaitIdle = false; s.mouseSawHeld = false; }
 			if (held && !s.mouseWaitIdle && frame >= kHoldFirst && frame <= kHoldLast) s.mouseSawHeld = true;   // a repeated hold while the button stays down does not arm another toggle
-			if (s.mouseSawHeld && !held && frame > kHoldLast) { s.mouseSawHeld = false; s.mouseWaitIdle = true; OverlayToggleSurface(); }   // holding the mouse button repeats the hold: toggle once
-			if (!held && frame <= kIdleFrame) s.mouseWaitIdle = false;
+			if (s.mouseSawHeld && !held && frame > kHoldLast) { s.mouseSawHeld = false; s.mouseWaitIdle = true; OverlayToggleSurface(); GetAsyncKeyState(VK_LBUTTON); GetAsyncKeyState(VK_RBUTTON); }   // the reads drop the press that made this hold   // holding the mouse button repeats the hold: toggle once
+			// The toggle ends on frame 40 (full gold), above the idle frame, so the flag cannot wait for frame 20 alone: with the squares switched on or off the button rests on 40
+			// (the correction below only runs once the flag is clear). It clears when the button is not held and either back at idle or the mouse button is up. While a button stays down
+			// a held mouse repeats the hold, and that must not toggle a second time.
+			if (s.mouseWaitIdle && !held && (frame <= kIdleFrame || !mouseDown)) s.mouseWaitIdle = false;
+			{
+				static int lastFrame = -2; static bool lastHeld = false, lastWait = false, lastSaw = false, lastDown = false;
+				if (VerboseLogsEnabled() && (frame != lastFrame || held != lastHeld || s.mouseWaitIdle != lastWait || s.mouseSawHeld != lastSaw || mouseDown != lastDown)) {
+					RS_VERBOSE_LOG("resources button: frame=%d held=%d waitIdle=%d sawHeld=%d mouseDown=%d squares=%d", frame, held, s.mouseWaitIdle, s.mouseSawHeld, mouseDown, OverlaySurfaceOn());
+					lastFrame = frame; lastHeld = held; lastWait = s.mouseWaitIdle; lastSaw = s.mouseSawHeld; lastDown = mouseDown;
+				}
+			}
 			if (s.mouseWaitIdle || held || s.mouseSawHeld) return;
 			if (frame == kIdleFrame || frame == kFullFrame) stopAt(OverlaySurfaceOn() ? kFullFrame : kIdleFrame);   // only the two rest frames are swapped; the game's own animations in between are left alone
 		}
