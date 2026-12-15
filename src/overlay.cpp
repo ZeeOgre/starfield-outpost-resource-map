@@ -461,6 +461,7 @@ namespace rs
 			f << "panel=" << s.panel << "\nminiMap=" << s.mini << "\nsurfaceMap=" << s.surface << "\nminiMapZoom=" << s.zoom << "\n"
 				<< "miniMapInnerRing=" << s.miniInner << "\nminiMapOuterRing=" << s.miniOuter
 				<< "\noverlayInnerRing=" << s.overlayInner << "\noverlayOuterRing=" << s.overlayOuter << "\nVerboseLogs=" << s.verbose << "\nUseGameResourceColors=" << s.gameColors << "\nmapCoordinates=" << s.mapCoordinates << "\nbiomeOverlay=" << s.biome << "\ncoordinateFormat=" << (s.coordinateDMS ? "dms" : "radians") << "\n";
+			f.close();
 			return static_cast<bool>(f);
 		}
 

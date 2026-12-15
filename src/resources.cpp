@@ -947,11 +947,18 @@ namespace rs
 					s_lastWorldCheck = t;
 					const std::uintptr_t pl = GetPlayer();
 					int pid = 0; std::uintptr_t mgr = 0; const char* why = nullptr;
-					if (pl && Prepare(pl, G, &pid, &mgr, &why) != 0 && std::strcmp(why, "Engine call faulted") != 0) g_worldGone.store(true, std::memory_order_relaxed);
+					if (pl && Prepare(pl, G, &pid, &mgr, &why) != 0 && std::strcmp(why, "Engine call faulted") != 0) {
+						// Cancel the old scan now. The map reset can stay pending across new panel scans.
+						g_job.active = false;
+						g_haveResult = false;
+						std::lock_guard lk(g_mapLock);
+						g_ctx.valid = false;
+						g_worldGone.store(true, std::memory_order_relaxed);
+					}
 				}
 			}
 			LogScannerDiagnostics(); // remains active with views hidden, verbose-only and on game thread
-			if (!g_wantArea.load(std::memory_order_relaxed) || g_worldGone.load()) g_job.active = false;
+			if (!g_wantArea.load(std::memory_order_relaxed)) g_job.active = false;
 			if (!g_wantArea.load(std::memory_order_relaxed) && !g_wantMap.load(std::memory_order_relaxed)) { RefreshCoordinateEstimates(); return; }   // nothing is shown: do no work
 			ProbeWorldspaceBiome(); // once-second identity check; successful metadata cached by cell/world/generation
 			if (g_wantMap.load(std::memory_order_relaxed)) MapFrame();

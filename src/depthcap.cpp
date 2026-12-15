@@ -778,10 +778,8 @@ namespace rs
 			std::lock_guard g(g_selMu);
 			if (newest != g_newestSeen) { g_newestSeen = newest; g_retryAt.clear(); }   // a new texture appeared: re-evaluate
 			if (g_sel) for (auto& c : cands) if (c.first == g_sel) pick = c.first;
-			if (!pick && g_preferred) {
-				const auto retry = g_retryAt.find(g_preferred);
-				if (retry == g_retryAt.end() || static_cast<LONG>(now - retry->second) >= 0)
-					for (const auto& c : cands) if (c.first == g_preferred) pick = c.first;
+			if (!pick && g_preferred && !g_retryAt.count(g_preferred)) {
+				for (const auto& c : cands) if (c.first == g_preferred) pick = c.first;
 			}
 			if (!pick) {
 				// Finish the untried pool before revisiting deferred candidates. Otherwise a
