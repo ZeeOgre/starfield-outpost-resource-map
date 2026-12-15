@@ -64,8 +64,9 @@ on the native 100m grid across map reopen/pan/zoom and sublocation movement, the
 on planet/loading/coordinate-origin changes.
 
 COORDINATES
-Cell XYZ uses metre offsets from the current worldcell origin, updated once per second. The
-Surface Map shows selected XY and captured ground Z, or unavailable until captured.
+Cell XYZ uses metre offsets from the current worldcell origin. Player readings update once
+per second. The Surface Map shows selected XY and ground Z, or unavailable until captured.
+Moving the cursor sends the latest point to the next game update for estimated angles.
 F4 adds estimated player and cursor/center Lat(Y), then Lon(X), on the Surface Map only.
 coordinateFormat=radians displays six decimals; dms shows degrees/minutes/seconds and hemispheres.
 Native doubles are retained. Stale/missing values are labeled unavailable.

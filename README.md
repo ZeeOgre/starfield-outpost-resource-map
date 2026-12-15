@@ -89,7 +89,7 @@ F3 toggles the biome layer (`biomeOverlay=0` by default). It draws native biome 
 
 Biome membership is cached on the native 100m grid while resources are sampled. Reopening, panning, zooming and moving between sublocations reuse recent results. The cache holds up to 65,536 cells and protects the current view when distant samples replace older entries. Planet, loading and coordinate-origin changes invalidate it. The point lookup is enabled only after matching the native player-biome result and parent-cell grid.
 
-Player Cell XYZ appears on the mini map; selected cursor/center Cell XY and depth-derived ground Z appear on the Surface Map. Values are metres relative to the current worldcell origin. Unknown ground height is labeled unavailable. Coordinate snapshots and the player-biome check update once per second.
+Player Cell XYZ appears on the mini map; selected cursor/center Cell XY and depth-derived ground Z appear on the Surface Map. Values are metres relative to the current worldcell origin. Unknown ground height is labeled unavailable. Player coordinates and biome checks update once per second. Moving the cursor sends the latest selected point to the next game update. When latitude and longitude are available, the displayed XYZ and angles come from the same sample.
 
 F4 enables estimated player and selected-point latitude/longitude on the Surface Map only (`mapCoordinates=0` by default). The order is **Lat(Y), then Lon(X)**. `coordinateFormat=radians` displays six decimals; `coordinateFormat=dms` displays degrees/minutes/seconds with hemisphere letters. Canonical values remain double-precision radians. Stale or missing readings are labeled unavailable.
 
@@ -211,7 +211,9 @@ to Nexus Mods without a GitHub release, whatever the version is.
 
 ### Surface Map render order
 
-On Starfield 1.16.244, the experimental pre-UI terrain draw is enabled with VerboseLogs=1 at a matching 5120x1440 SDR output. The planet card and POI icons were visually verified over biome and resource colors on Eridani III before batching. The current renderer reuses a GPU buffer for unchanged terrain and submits the quads in one instanced draw. This update still needs in-game verification. Other configurations use the Present overlay with a planet-card exclusion.
+On Starfield 1.16.244, the experimental pre-UI terrain draw is enabled with VerboseLogs=1 at a matching 5120x1440 SDR output. On Eridani III the planet card and POI icons appeared above the biome and resource colors. Other configurations draw at Present and exclude the planet card and active prompt.
+
+Both paths reuse unchanged terrain in a single instanced draw on RGBA8 UNORM output. Other formats and unavailable GPU batches fall back to ImGui. The new Present batching path still needs in-game verification.
 
 ## Credits
 Uses [Dear ImGui](https://github.com/ocornut/imgui) (MIT) and [MinHook](https://github.com/TsudaKageyu/minhook) (BSD 2-Clause).

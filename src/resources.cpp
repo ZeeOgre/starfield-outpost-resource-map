@@ -37,7 +37,7 @@ namespace rs
 	void SetBiomeOverlay(bool enabled) { if (g_biomeOverlay.exchange(enabled) != enabled) g_paletteDirty = true; }
 	bool BiomeOverlayEnabled() { return g_biomeOverlay.load(); }
 	static std::mutex g_coordinateLock;
-	struct CoordinateRequest { float xyz[3]{}; int generation = -1; DWORD requestedAt = 0; };
+	struct CoordinateRequest { float xyz[3]{}; int generation = -1; DWORD requestedAt = 0; unsigned session = 0; };
 	// Native plain-value surface coordinate: face byte at0, normalized U/V doubles at8/10.
 	struct SurfaceCoordinate { unsigned char face = 255, padding[7]{}; double u = NAN, v = NAN; };
 	static_assert(sizeof(SurfaceCoordinate) == 24);
@@ -50,17 +50,23 @@ namespace rs
 	static std::unordered_set<std::uint64_t> g_coordinateChecks;
 	static void ObserveCoordinateAnchor(std::uint32_t form, std::uint32_t handle, const float* xyz, const double* pair);
 	static CoordinateRequest g_coordinateRequest;
+	static std::atomic<bool> g_pointPending{ false };
 	static std::atomic<bool> g_coordinateDisplayEnabled{ false };
 	void SetCoordinateDisplayEnabled(bool enabled) { g_coordinateDisplayEnabled = enabled; }
 	bool CoordinateSamplingNeeded() { return g_coordinateDisplayEnabled.load() || VerboseLogsEnabled(); }
 	static CoordinateEstimate g_playerCoordinates, g_selectedCoordinates;
 	static void RefreshCoordinateEstimates();
 
-	void RequestMapCoordinates(float x, float y, float z)
+	void RequestMapCoordinates(float x, float y, float z, bool fresh)
 	{
 		if (!std::isfinite(x) || !std::isfinite(y) || std::fabs(x) > 1e7f || std::fabs(y) > 1e7f) return;
 		std::lock_guard lock(g_coordinateLock);
-		g_coordinateRequest = { { x, y, z }, MapGeneration(), GetTickCount() };
+		const int generation = MapGeneration();
+		const bool changed = generation != g_coordinateRequest.generation || x != g_coordinateRequest.xyz[0]
+			|| y != g_coordinateRequest.xyz[1] || !(z == g_coordinateRequest.xyz[2] || (std::isnan(z) && std::isnan(g_coordinateRequest.xyz[2])));
+		if (fresh) g_selectedCoordinates.valid = false;
+		g_coordinateRequest = { { x, y, z }, generation, GetTickCount(), g_coordinateRequest.session + unsigned(fresh) };
+		if (changed || !g_selectedCoordinates.valid) g_pointPending = true;
 	}
 
 	void GetCoordinateEstimates(CoordinateEstimate& player, CoordinateEstimate& selected)
@@ -402,7 +408,10 @@ namespace rs
 		std::unordered_map<std::uintptr_t, int>     g_regByPtr;
 		Layer                                       g_fine, g_coarse;
 		bool                                        g_layersInit = false;
-		std::atomic<long long>                       g_mapRev{ 0 };   // bumped whenever any cell changes (invalidates the legend and the drawn squares)
+		std::atomic<long long> g_mapRev{ 0 };  // changes to drawable cells, filter or palette
+		std::atomic<long long> g_scanRev{ 0 }; // coverage includes empty cells
+		unsigned long long g_legendRev = 0;     // sorted legend rows, protected by g_mapLock
+		long long g_resourceRev = 0;           // nearest-resource search, protected by g_mapLock
 		int                                         g_filter = -1;             // -1 = all, else registry index
 		volatile bool                               g_interestOn = false;      // Surface Map open: refine the detailed scan where the map looks
 			volatile bool                               g_coarseOnly = false;      // Surface Map zoomed far out: draw only the coarse cells and skip the fine scan
@@ -593,7 +602,7 @@ namespace rs
 			}
 			if (!slot.id) ++g_biomeCount;
 			slot = { gx, gy, id };
-			++g_mapRev;
+			if (BiomeOverlayEnabled()) ++g_mapRev;
 			// Bounded detail; aggregate counters above cover the full scan without per-sample log spam.
 			if (g_biomeCount <= 16) RS_VERBOSE_LOG("biome sample: xy=(%.3f,%.3f) grid=(%d,%d) biome=%08X generation=%d", x, y, gx, gy, id, MapGeneration());
 		}
@@ -611,6 +620,7 @@ namespace rs
 			const bool game = UseGameResourceColors();
 			for (auto& entry : g_reg) entry.color = game && entry.gameColorValid ? entry.gameColor : entry.overrideColor;
 			++g_mapRev;
+			++g_legendRev;
 			RS_VERBOSE_LOG("map appearance: resourcePalette=%s biomeOverlay=%d; cached colors and membership preserved", game ? "game" : "override", BiomeOverlayEnabled());
 		}
 
@@ -688,7 +698,22 @@ namespace rs
 			for (int i = 0; i < n; ++i) { const int r = RegIndexFor(buf[i]); if (r >= 0) mask |= (1ull << r); }
 			const std::uint64_t cur = L.Get(ix, iy);
 			const std::uint64_t nv = (cur == kUnscanned || replace) ? mask : (cur | mask);
-			if (nv != cur) ++g_mapRev;
+			if (nv != cur) {
+				++g_scanRev;
+				// Empty coarse terrain affects coverage, never the drawn squares.
+				// A newly scanned fine cell can still hide a coarse resource.
+				if (nv || cur != kUnscanned) { ++g_resourceRev; ++g_mapRev; }
+				else if (&L == &g_fine) {
+					// Match GetMapView's coarse-centre test, including negative coordinates.
+					const float scale = g_coarse.cell / g_fine.cell;
+					const int x = static_cast<int>(std::floor(ix / scale));
+					const int y = static_cast<int>(std::floor(iy / scale));
+					if (ix == std::floor((x + 0.5f) * scale) && iy == std::floor((y + 0.5f) * scale)) {
+						const auto coarse = g_coarse.Get(x, y);
+						if (coarse && coarse != kUnscanned) ++g_mapRev;
+					}
+				}
+			}
 			if (L.rescanning && cur == 0 && nv != 0) ++L.changed;
 			L.Set(ix, iy, nv);
 			return true;
@@ -1093,33 +1118,51 @@ namespace rs
 		static int cacheGeneration = -1, cachePlanet = 0;
 		static std::uintptr_t cacheWorld = 0;
 		static DWORD lastPoll = 0;
+		static std::uintptr_t cachePlayer = 0;
+		static bool contextReady = false;
+		static std::vector<std::uint64_t> activeNodes;
+		static size_t playerNodes = 0;
+		if (!CoordinateSamplingNeeded()) return;
 		const DWORD now = GetTickCount();
-		if (lastPoll && now - lastPoll < 1000) return;
-		lastPoll = now;
-		CoordinateRequest request; CoordinateCalibration calibration;
-		{ std::lock_guard lock(g_coordinateLock); request = g_coordinateRequest; calibration = g_coordinateCalibration; }
 		const int generation = MapGeneration();
-		const bool wantSelected = request.generation == generation && now - request.requestedAt <= 2500;
-		if (!CoordinateSamplingNeeded() && !wantSelected) return;
+		const bool poll = !lastPoll || now - lastPoll >= 1000;
+		// Coalesce movement to the latest point on the next game tick. A still
+		// cursor only needs the normal heartbeat, as do the player and logs.
+		if (!poll && !g_pointPending.load()) return;
+		CoordinateRequest request; CoordinateCalibration calibration;
+		{
+			std::lock_guard lock(g_coordinateLock);
+			request = g_coordinateRequest;
+			calibration = g_coordinateCalibration;
+			g_pointPending = false;
+		}
+		const bool wantSelected = request.generation == generation && GetTickCount() - request.requestedAt <= 2500;
+		if (!poll && !wantSelected) return;
 		CoordinateEstimate player, selected;
 		player.generation = selected.generation = generation;
 		player.sampledAt = selected.sampledAt = now;
 		std::uintptr_t world = 0;
-		int planet = 0, biome = 0; std::uint32_t worldPlanet = 0;
+		int planet = g_ctx.planetId, biome = 0; std::uint32_t worldPlanet = 0;
 		const auto ref = GetPlayer();
 		const bool context = g_haveTask && g_ctx.valid && !g_worldGone.load()
 			&& addr::Resolve(addr::PointSurfaceAngles) && ref && Rd(g_globalG, world) && world
-			&& ReadPlayerBiome(ref, &planet, &biome) && planet != 0 && planet == g_ctx.planetId
-			&& Rd(world + off::kWorldPlanetId, worldPlanet) && worldPlanet == static_cast<std::uint32_t>(planet);
-		if (context) {
-			if (cacheGeneration != generation || cachePlanet != planet || cacheWorld != world) {
-				nodes.clear(); cacheGeneration = generation; cachePlanet = planet; cacheWorld = world;
-				RS_VERBOSE_LOG("coordinate cache: reset generation=%d planet=%08X world=%p; native 100m center lattice", generation, planet, reinterpret_cast<void*>(world));
+			&& Rd(world + off::kWorldPlanetId, worldPlanet) && planet != 0 && worldPlanet == static_cast<std::uint32_t>(planet);
+		const bool changedContext = cacheGeneration != generation || cachePlayer != ref || cachePlanet != planet || cacheWorld != world;
+		const bool refreshPlayer = poll || changedContext;
+		if (refreshPlayer) {
+			lastPoll = now;
+			if (changedContext) {
+				nodes.clear(); cacheGeneration = generation; cachePlanet = planet; cacheWorld = world; cachePlayer = ref;
+				if (context) RS_VERBOSE_LOG("coordinate cache: reset generation=%d planet=%08X world=%p; native 100m center lattice", generation, planet, reinterpret_cast<void*>(world));
 			}
+			contextReady = context && ReadPlayerBiome(ref, &planet, &biome) && planet == g_ctx.planetId;
+		}
+		if (context && contextReady) {
+			const bool trace = refreshPlayer && VerboseLogsEnabled();
 			unsigned newQueries = 0, cacheHits = 0;
-			// Retain only this poll's player/selected stencils (at most ten nodes with verbose probes).
-			std::vector<std::uint64_t> activeNodes;
-			activeNodes.reserve(10);
+			// The first five keys at most belong to the player. Keep those across
+			// point-only updates and replace only the cursor stencil.
+			activeNodes.resize(refreshPlayer ? 0 : playerNodes);
 			auto nodeAt = [&](int gx, int gy, AngularNode& out) {
 				const auto key = (std::uint64_t(static_cast<std::uint32_t>(gx)) << 32) | static_cast<std::uint32_t>(gy);
 				activeNodes.push_back(key);
@@ -1130,7 +1173,7 @@ namespace rs
 				double raw[2] = { NAN, NAN }; ++newQueries;
 				if (!DiagnosticGridAngles(world, center, raw) || std::fabs(raw[0]) > pi + 1e-9 || std::fabs(raw[1]) > pi * 0.5 + 1e-9) return false;
 				out = { raw[0], raw[1] }; nodes.emplace(key, out);
-				RS_VERBOSE_LOG("coordinate grid node: generation=%d grid=(%d,%d) centerXY=(%.3f,%.3f) Lat(Y)=%.9f Lon(X)=%.9f source=native-center", generation, gx, gy, center[0], center[1], out.lat, out.lon);
+				if (trace) RS_VERBOSE_LOG("coordinate grid node: generation=%d grid=(%d,%d) centerXY=(%.3f,%.3f) Lat(Y)=%.9f Lon(X)=%.9f source=native-center", generation, gx, gy, center[0], center[1], out.lat, out.lon);
 				return true;
 			};
 			auto estimate = [&](const char* role, const float* xyz, CoordinateEstimate& out) {
@@ -1144,7 +1187,7 @@ namespace rs
 				if (calibration.generation == generation && calibration.planet == worldPlanet && calibration.world == world && calibration.checks > 0 && calibration.maxResidual <= 5e-7
 					&& FitCoordinates(calibration, xyz[0], xyz[1], modelLat, modelLon, withinTriangle)) {
 					out.latitude = modelLat; out.longitude = modelLon; out.valid = true;
-					RS_VERBOSE_LOG("coordinate estimate: role=%s xyz=(%.3f,%.3f,%.3f) Lat(Y)=%.9f Lon(X)=%.9f source=calibrated-native-projection checks=%u maxControlResidual=%.12g insideAnchorTriangle=%d planet=%08X generation=%d; continuous estimate, accuracy unverified away from control points", role, xyz[0], xyz[1], xyz[2], out.latitude, out.longitude, calibration.checks, calibration.maxResidual, withinTriangle, planet, generation);
+					if (trace) RS_VERBOSE_LOG("coordinate estimate: role=%s xyz=(%.3f,%.3f,%.3f) Lat(Y)=%.9f Lon(X)=%.9f source=calibrated-native-projection checks=%u maxControlResidual=%.12g insideAnchorTriangle=%d planet=%08X generation=%d; continuous estimate, accuracy unverified away from control points", role, xyz[0], xyz[1], xyz[2], out.latitude, out.longitude, calibration.checks, calibration.maxResidual, withinTriangle, planet, generation);
 					return;
 				}
 				AngularNode corners[4]{};
@@ -1163,29 +1206,36 @@ namespace rs
 				if (!std::isfinite(horizontal) || !std::isfinite(vector[2]) || std::hypot(horizontal, vector[2]) < 0.5) return;
 				out.latitude = std::atan2(vector[2], horizontal);
 				out.longitude = std::atan2(vector[1], vector[0]); out.valid = true;
+				if (!trace) return;
 				double fitLat = 0, fitLon = 0; bool inside = false;
 				const bool fitAvailable = calibration.generation == generation && calibration.planet == worldPlanet && calibration.world == world && FitCoordinates(calibration, xyz[0], xyz[1], fitLat, fitLon, inside);
 				const double gridLat = out.latitude, gridLon = out.longitude;
 				const double fitDelta = fitAvailable ? std::hypot(fitLat-gridLat, std::remainder(fitLon-gridLon, 2*pi)*std::cos(gridLat)) : NAN;
 				// Unvalidated models remain diagnostic; the checked model takes the fast path above.
-				RS_VERBOSE_LOG("coordinate method: role=%s selected=%s fitAvailable=%d independentChecks=%u insideAnchorTriangle=%d fitVsGridRadians=%.12g fitLat(Y)=%.9f fitLon(X)=%.9f gridInterpolationLat(Y)=%.9f gridInterpolationLon(X)=%.9f generation=%d", role, "cached-grid-interpolation", fitAvailable, calibration.checks, inside, fitDelta, fitLat, fitLon, gridLat, gridLon, generation);
+				RS_VERBOSE_LOG("coordinate method: role=%s selected=%s fitAvailable=%d independentChecks=%u insideAnchorTriangle=%d fitVsGridRadians=%.12g fitLat(Y)=%.9f fitLon(X)=%.9f gridInterpolationLat(Y)=%.9f gridInterpolationLon(X)=%.9f generation=%d", role, "cached-grid-interpolation", fitAvailable, fitAvailable ? calibration.checks : 0u, inside, fitDelta, fitLat, fitLon, gridLat, gridLon, generation);
 				AngularNode raw{};
 				const bool rawValid = VerboseLogsEnabled() && nodeAt(BiomeGrid(xyz[0]), BiomeGrid(xyz[1]), raw);
 				RS_VERBOSE_LOG("coordinate estimate: role=%s xyz=(%.3f,%.3f,%.3f) Lat(Y)=%.9f Lon(X)=%.9f nativeGridValid=%d nativeLat(Y)=%.9f nativeLon(X)=%.9f stencil=(%d,%d)..(%d,%d) weights=(%.6f,%.6f,%.6f,%.6f) planet=%08X generation=%d source=estimated-native-centers-see-coordinate-method; estimate, accuracy unverified", role, xyz[0], xyz[1], xyz[2], out.latitude, out.longitude, rawValid, raw.lat, raw.lon, x0, y0, x0+1, y0+1, weights[0], weights[1], weights[2], weights[3], planet, generation);
 			};
-			float xyz[3]{}; bool position = true;
-			for (int i = 0; i < 3; ++i) position = Rd(ref + off::kRefLocationX + i*4, xyz[i]) && position;
-			if (position) estimate("player", xyz, player);
+			if (refreshPlayer) {
+				float xyz[3]{}; bool position = true;
+				for (int i = 0; i < 3; ++i) position = Rd(ref + off::kRefLocationX + i*4, xyz[i]) && position;
+				if (position) estimate("player", xyz, player);
+				playerNodes = activeNodes.size();
+			}
 			if (wantSelected) estimate("cursor-or-center", request.xyz, selected);
 			for (auto it = nodes.begin(); it != nodes.end();) {
 				if (std::find(activeNodes.begin(), activeNodes.end(), it->first) == activeNodes.end()) it = nodes.erase(it);
 				else ++it;
 			}
-			RS_VERBOSE_LOG("coordinate cache: generation=%d nodes=%zu newQueries=%u hits=%u playerValid=%d selectedValid=%d; successful nodes reused across map views", generation, nodes.size(), newQueries, cacheHits, player.valid, selected.valid);
+			if (trace) RS_VERBOSE_LOG("coordinate cache: generation=%d nodes=%zu newQueries=%u hits=%u playerValid=%d selectedValid=%d; successful nodes reused across map views", generation, nodes.size(), newQueries, cacheHits, player.valid, selected.valid);
 		} else {
-			RS_VERBOSE_LOG("coordinate estimate: context unavailable generation=%d; no geographic estimate published", generation);
+			contextReady = false;
+			if (poll) RS_VERBOSE_LOG("coordinate estimate: context unavailable generation=%d; no geographic estimate published", generation);
 		}
-		{ std::lock_guard lock(g_coordinateLock); g_playerCoordinates = player; g_selectedCoordinates = selected; }
+		std::lock_guard lock(g_coordinateLock);
+		if (refreshPlayer || !context) g_playerCoordinates = player;
+		if (request.session == g_coordinateRequest.session) g_selectedCoordinates = selected;
 	}
 
 	static void LogReferenceAngleSample(const char* role, std::uintptr_t ref, std::uint32_t markerHandle)
@@ -1433,12 +1483,17 @@ namespace rs
 		const DWORD tnow = GetTickCount();
 		static bool lastGameColors = false;
 		static int lastGeneration = -1;
-		if (lastGeneration == MapGeneration() && lastGameColors == UseGameResourceColors() && tnow - lt < 250 && std::fabs(cx - lcx) < 0.5f && std::fabs(cy - lcy) < 0.5f && std::fabs(radius - lr) < 0.5f) { out = lout; known = lknown; return; }
+		static long long lastScan = -1;
+		const bool nearby = std::fabs(cx - lcx) < 0.5f && std::fabs(cy - lcy) < 0.5f;
+		if (lastGeneration == MapGeneration() && lastGameColors == UseGameResourceColors() && radius == lr
+			&& ((cx == lcx && cy == lcy && lastScan == g_scanRev) || tnow - lt < (nearby ? 250u : 33u))) {
+			out = lout; known = lknown; return;
+		}
 		out.clear();
 		known = 0.f;
 		std::lock_guard lk(g_mapLock);
 		if (!g_mapPlanet || g_reg.empty()) return;
-		std::vector<int> hits(g_reg.size(), 0);
+		int hits[64]{}; // registry is capped at 62 resources
 		int total = 0, scanned = 0;
 		const float step = 8.f;
 		for (float dy = -radius; dy <= radius; dy += step)
@@ -1450,7 +1505,7 @@ namespace rs
 					if (m == kUnscanned) m = g_coarse.Get(static_cast<int>(std::floor(wx / g_coarse.cell)), static_cast<int>(std::floor(wy / g_coarse.cell)));
 				if (m == kUnscanned) continue;
 				++scanned;
-				for (size_t b = 0; b < g_reg.size(); ++b) if (m >> b & 1) ++hits[b];
+				for (; m; m &= m - 1) ++hits[std::countr_zero(m)];
 			}
 		known = total ? static_cast<float>(scanned) / static_cast<float>(total) : 0.f;
 		for (size_t b = 0; b < g_reg.size(); ++b) {
@@ -1463,6 +1518,7 @@ namespace rs
 			out.push_back(e);
 		}
 		std::sort(out.begin(), out.end(), [](const AreaEntry& a, const AreaEntry& b) { return a.rank != b.rank ? a.rank > b.rank : a.coverage > b.coverage; });
+		lastScan = g_scanRev.load();
 		lastGeneration = MapGeneration(); lastGameColors = UseGameResourceColors();
 		lcx = cx; lcy = cy; lr = radius; lknown = known; lt = tnow; lout = out;
 	}
@@ -1484,7 +1540,11 @@ namespace rs
 
 	void GetMapView(MapView& out, float half, float panX, float panY, float mapPx, const float* clip, bool wantCells, bool coarseOnly)
 	{
-		out = MapView{};
+		// Reuse the caller's storage. A status-only refresh leaves its visible
+		// cells intact so a new depth image can reproject the same data.
+		out.valid = false;
+		out.filterName.clear();
+		if (wantCells) { out.cells.clear(); out.biomeCells.clear(); }
 		std::lock_guard lk(g_mapLock);
 		ApplyPaletteChange();
 		if (!g_ctx.valid || !g_mapPlanet) return;
@@ -1576,10 +1636,11 @@ namespace rs
 		static float lastLx = 1e30f, lastLy = 1e30f;
 		static std::vector<MapLegendEntry> cachedLegend;
 		const DWORD now = GetTickCount();
-		const long long cnt = g_mapRev;   // changes whenever any cell changes, including a resource being removed
+		const long long cnt = g_resourceRev; // palette, biome and empty-cell changes do not affect distances
 		const bool legendMoved = (px - lastLx) * (px - lastLx) + (py - lastLy) * (py - lastLy) > 25.f;
 		static int legendGeneration = -1;
 		if (legendGeneration != MapGeneration() || cachedLegend.size() != g_reg.size() || (now - lastLegend > 2000 && (cnt != lastCount || legendMoved))) {
+			++g_legendRev;
 			legendGeneration = MapGeneration();
 			lastLegend = now; lastCount = cnt; lastLx = px; lastLy = py;
 			cachedLegend.assign(g_reg.size(), MapLegendEntry{});
@@ -1609,9 +1670,15 @@ namespace rs
 			}
 			for (size_t r = 0; r < g_reg.size(); ++r) if (nd2[r] < 3.0e38f) { cachedLegend[r].nearest = std::sqrt(nd2[r]); cachedLegend[r].bearing = std::atan2(ndx[r], ndy[r]) * 57.29578f; }
 		}
-		out.legend = cachedLegend;
-		// Swatches follow F5 immediately, independent of the nearest-cell timer.
-		for (size_t i = 0; i < out.legend.size(); ++i) out.legend[i].color = g_reg[i].color;
+		// Reuse the sorted rows until distances or swatches change.
+		if (out.legendRevision != g_legendRev || out.legend.size() != cachedLegend.size()) {
+			out.legend = cachedLegend;
+			for (size_t i = 0; i < out.legend.size(); ++i) out.legend[i].color = g_reg[i].color;
+			std::sort(out.legend.begin(), out.legend.end(), [](const auto& a, const auto& b) {
+				return a.rank != b.rank ? a.rank > b.rank : a.name < b.name;
+			});
+			out.legendRevision = g_legendRev;
+		}
 	}
 
 	void Update(Snapshot& out)

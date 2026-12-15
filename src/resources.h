@@ -23,7 +23,7 @@ namespace rs
 	// Render thread requests a selected point; native sampling remains on the game thread.
 	void SetCoordinateDisplayEnabled(bool enabled);
 	bool CoordinateSamplingNeeded();
-	void RequestMapCoordinates(float x, float y, float z);
+	void RequestMapCoordinates(float x, float y, float z, bool fresh);
 	void GetCoordinateEstimates(CoordinateEstimate& player, CoordinateEstimate& selected);
 	// Starfield.esm: OutpostBuildAreaRadius (AVIF 0x63FC5) on OutpostBeaconActivator (0x2C60E9) is 150 m.
 	// Baseline for inner ring sentinel -1 and the unchanged resource scan radius.
@@ -52,11 +52,12 @@ namespace rs
 		float heading{}; int filter{ -1 }; bool scanning{};
 		std::vector<MapCellOut> cells, biomeCells; std::vector<MapLegendEntry> legend;
 		std::string playerBiome;
+		unsigned long long legendRevision{};
 	};
 	// half = half-width of the view in metres, pan = offset of the map centre from the player (metres), mapPx = on-screen size
 	// Only cells that hold a resource are returned. clip: optional world rectangle minx,miny,maxx,maxy.
-	void GetMapView(MapView& out, float half, float panX, float panY, float mapPx, const float* clip = nullptr, bool wantCells = true, bool coarseOnly = false);   // wantCells = false: only the legend and status are filled in (cheap); coarseOnly = draw the coarse (32 m) cells only
-	// Changes whenever any map cell changes; lets callers reuse what they drew from the cells.
+	void GetMapView(MapView& out, float half, float panX, float panY, float mapPx, const float* clip = nullptr, bool wantCells = true, bool coarseOnly = false);   // wantCells = false: refresh status and legend, retain existing cell arrays; coarseOnly = draw the coarse (32 m) cells only
+	// Tracks drawable cell, filter and palette changes within a map generation.
 	long long MapRevision();
 	struct AreaEntry { std::string name, rarity; unsigned color{}; int rank{}; float coverage{}; };
 	// Resources inside a circle (world metres) from the scanned grids; `known` = fraction of the circle that has been scanned.
