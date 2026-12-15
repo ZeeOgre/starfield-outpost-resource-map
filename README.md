@@ -182,6 +182,7 @@ The `scripts/` folder has PowerShell helpers (run them from the repo folder with
 | `install-release.ps1` | Builds the release plugin and installs it into the game (the game must be closed). `-SkipBuild` installs the last build as it is. |
 | `install-dev.ps1` | Builds the hot reload build and installs its loader. When the loader is already installed it only rebuilds the core, which works while the game runs: press `F11` to load it. |
 | `uninstall.ps1` | Removes the plugin: `-Kind release`, `-Kind dev` or `-Kind all` (the default). `-RemoveSettings` also deletes `controls.ini` and the other saved files; `-Force` tries while the game runs. |
+| `new-release-notes.ps1` | Writes `release-notes/<version>.md` for the current version with AI (the Claude Code CLI) from the changes since the last release. `-Hint "..."` adds advice for one release, `-Force` replaces a note, `-ShowPrompt` prints the prompt without calling the AI. |
 | `bump-version.ps1` | Sets the version everywhere it is written: `-Version 1.2.0`, or `-Bump major\|minor\|patch`. `-Check` lists places that disagree. A version that is not higher is refused unless `-Force` is given. |
 
 The game folder is found from Steam; pass `-GameDir <folder>` or set `STARFIELD_DIR` if it is somewhere else.
@@ -217,6 +218,17 @@ version, raise the version in `src/main.cpp` before merging (`scripts\bump-versi
 A merge that does not raise the version (a documentation change, for example, which the pull request version check allows) publishes nothing: the first job of the
 workflow compares the version before and after the push and stops there. Run the workflow by hand from the Actions tab (Release > Run workflow) to build and upload
 to Nexus Mods without a GitHub release, whatever the version is.
+
+#### Release notes
+Every version needs a release note in `release-notes/<version>.md`. Create it after raising the version: `powershell -ExecutionPolicy Bypass -File scripts\new-release-notes.ps1` asks Claude
+(the Claude Code CLI, signed in) to write it from the changes since the last release, checks it and saves it. Read it, edit it if you like, and commit it with the version bump. How the AI writes
+the notes (audience, what to leave out, length, examples) is in `.ai/RELEASE-NOTES.md`: edit that file to tune it, then run the script again with `-Force`. The `release-notes` skill
+lets a Claude Code session do the same.
+
+The note is required in two places. The pull request check `Release notes present` (`.github/workflows/release-notes-check.yml`, `.github/scripts/check-release-notes.sh`) fails when a change
+more than documentation has no valid note for the version in `src/main.cpp`; make it block merging under Settings > Branches > branch protection rule for `main` > Require status checks. The release
+workflow checks it again before building and publishes it: the GitHub release body is the note, and Nexus Mods gets the one-line summary as the file description and the note as the changelog.
+The Nexus upload needs the repository variable `NEXUS_MOD_ID` (the number in the mod page's URL) in addition to `NEXUS_FILE_ID` and the `NEXUSMODS_API_KEY` secret.
 
 ### Surface Map render order
 

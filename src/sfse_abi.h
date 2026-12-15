@@ -11,7 +11,6 @@ namespace rs::sfse
 		return ((a & 0xFF) << 24) | ((b & 0xFF) << 16) | ((c & 0xFFF) << 4) | (d & 0xF);
 	}
 
-	constexpr std::uint32_t kPluginVersion = Pack(1, 2, 0, 0);   // 1.2.0; keep in step with the release version
 	constexpr const char*   kAuthor = "tuffant21";
 	constexpr std::uint32_t kInterfaceTask = 4;                  // SFSEInterface::QueryInterface id of the task interface
 
@@ -31,11 +30,13 @@ namespace rs::sfse
 	};
 	static_assert(sizeof(PluginVersionData) == 0x25C);
 
-	constexpr PluginVersionData MakeVersionData(const char* name)
+	// The version of record is the Pack(a, b, c, d) call in src/main.cpp (the release workflow, the pull request version check and scripts/bump-version.ps1 read it there);
+	// the hot-reload stub repeats it in src/dev/stub.cpp (bump-version.ps1 keeps the two in step).
+	constexpr PluginVersionData MakeVersionData(const char* name, std::uint32_t version)
 	{
 		PluginVersionData d{};
 		d.dataVersion = 1;
-		d.pluginVersion = kPluginVersion;
+		d.pluginVersion = version;
 		for (std::size_t i = 0; name[i] && i < sizeof(d.pluginName) - 1; ++i) d.pluginName[i] = name[i];
 		for (std::size_t i = 0; kAuthor[i] && i < sizeof(d.author) - 1; ++i) d.author[i] = kAuthor[i];
 		d.addressIndependence = 1 << 2;    // kAddressIndependence_AddressLibraryV2: every address comes from the Address Library (1.15.216+) or RTTI

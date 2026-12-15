@@ -6,7 +6,7 @@
 #include "core_api.h"
 #include "sfse_abi.h"
 
-extern "C" __declspec(dllexport) constinit rs::sfse::PluginVersionData SFSEPlugin_Version = rs::sfse::MakeVersionData("Outpost Resource Map");
+extern "C" __declspec(dllexport) constinit rs::sfse::PluginVersionData SFSEPlugin_Version = rs::sfse::MakeVersionData("Outpost Resource Map", rs::sfse::Pack(1, 2, 0, 0));
 
 extern "C" __declspec(dllexport) bool SFSEPlugin_Load(const void* sfse)
 {

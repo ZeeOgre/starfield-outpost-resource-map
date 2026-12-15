@@ -41,7 +41,7 @@ $current = [version]("{0}.{1}.{2}" -f $m.Groups[1].Value, $m.Groups[2].Value, $m
 # the places that repeat the version: file, what to look for (group 1 stays, group 2 is the number), and a name for the messages
 $places = @(
     @{ File = "src\main.cpp"; Name = "the load log line"; Pattern = '(Outpost Resource Map )(\d+\.\d+\.\d+)( loading)' },
-    @{ File = "src\dev\stub.cpp"; Name = "the dev stub"; Pattern = '(?m)^(\t\(\d+u << 24\)[^\r\n]*?,\s*// )(\d+\.\d+\.\d+)()' },
+    @{ File = "src\dev\stub.cpp"; Name = "the dev stub"; Pattern = '(rs::sfse::Pack\(\d+, \d+, \d+, \d+\)\);\s*// )(\d+\.\d+\.\d+)()' },
     @{ File = "package.ps1"; Name = "package.ps1 default"; Pattern = '(\[string\]\$Version = ")(\d+\.\d+\.\d+)(")' },
     @{ File = "README.md"; Name = "the README example"; Pattern = '(package\.ps1 -Version )(\d+\.\d+\.\d+)()' },
     @{ File = "release\README.txt"; Name = "the release README"; Pattern = '(?m)\A(Outpost Resource Map )(\d+\.\d+\.\d+)()' },
@@ -101,14 +101,13 @@ Update-File "src\main.cpp" {
     $t
 } "Pack() and the load log line"
 
-# stub: the packed number is written out as an expression, like Pack() does: (a << 24) | (b << 16) | (c << 4)
-$expr = "(" + $new.Major + "u << 24)"
-if ($new.Minor) { $expr += " | (" + $new.Minor + "u << 16)" }
-if ($new.Build) { $expr += " | (" + $new.Build + "u << 4)" }
+# the hot-reload stub repeats the version: a Pack() call and a trailing comment
 Update-File "src\dev\stub.cpp" {
     param($t)
-    [regex]::Replace($t, '(?m)^(\t)\(\d+u << 24\)[^\r\n]*?,(\s*)// \d+\.\d+\.\d+', { param($x) "`t$expr,$($x.Groups[2].Value)// $newText" })
-} "version data"
+    $t = [regex]::Replace($t, $packPattern, { param($x) "Pack($($new.Major), $($new.Minor), $($new.Build), $($x.Groups[4].Value))" }, 'None')
+    foreach ($p in $places | Where-Object { $_.File -eq "src\dev\stub.cpp" }) { $t = [regex]::Replace($t, $p.Pattern, ('${1}' + $newText + '${3}')) }
+    $t
+} "Pack() and the version comment"
 
 foreach ($p in $places | Where-Object { $_.File -ne "src\main.cpp" -and $_.File -ne "src\dev\stub.cpp" }) {
     $pattern = $p.Pattern
@@ -125,4 +124,5 @@ foreach ($p in $places | Where-Object { $_.File -ne "src\main.cpp" -and $_.File 
 if (-not $changes) { Write-Host "Nothing to change: everything already says $newText." }
 else {
     Write-Host "Done. Edit the file description in release\nexus-page.md if the new version needs different words, then build and commit." -ForegroundColor Green
+    Write-Host "Also write the release note: powershell -ExecutionPolicy Bypass -File scripts\new-release-notes.ps1 (release-notes\$newText.md is required to merge and to release)." -ForegroundColor Green
 }

@@ -2,7 +2,8 @@
 # The mod page and its first file must already exist. Needs:
 #   - the repository secret NEXUSMODS_API_KEY (an API key from https://www.nexusmods.com/settings/api-keys)
 #   - the repository variable NEXUS_FILE_ID (the file's id: "Advanced" on the Files tab of the mod page, or the Manage Files page)
-# Both are required: a run without them fails, so a missing key or id is noticed instead of the upload quietly not happening.
+#   - the repository variable NEXUS_MOD_ID (the mod's id: the number in the mod page's URL, nexusmods.com/starfield/mods/<id>); the changelog is added through it
+# All three are required: a run without them fails, so a missing key or id is noticed instead of the upload quietly not happening.
 name: Upload to Nexus Mods
 
 on:
@@ -14,6 +15,10 @@ on:
         required: true
       artifact:
         description: Name of the workflow artifact that holds OutpostResourceMap-<version>.zip
+        type: string
+        required: true
+      notes-artifact:
+        description: Name of the workflow artifact that holds the exported release notes (nexus-description.txt and nexus-changelog.txt, see .github/scripts/check-release-notes.sh)
         type: string
         required: true
     secrets:
@@ -28,11 +33,16 @@ jobs:
     runs-on: ubuntu-latest
     env:
       NEXUS_FILE_ID: ${{ vars.NEXUS_FILE_ID }}
+      NEXUS_MOD_ID: ${{ vars.NEXUS_MOD_ID }}
     steps:
-      - name: Check that the file id is set
+      - name: Check that the file id and the mod id are set
         run: |
           if [ -z "$NEXUS_FILE_ID" ]; then
             echo "::error::The repository variable NEXUS_FILE_ID is not set (Settings > Secrets and variables > Actions > Variables)."
+            exit 1
+          fi
+          if [ -z "$NEXUS_MOD_ID" ]; then
+            echo "::error::The repository variable NEXUS_MOD_ID is not set (the number in the mod page's URL; Settings > Secrets and variables > Actions > Variables). The changelog needs it."
             exit 1
           fi
 
@@ -40,6 +50,23 @@ jobs:
         uses: actions/download-artifact@v8
         with:
           name: ${{ inputs.artifact }}
+
+      - name: Get the release notes
+        uses: actions/download-artifact@v8
+        with:
+          name: ${{ inputs.notes-artifact }}
+          path: release-notes
+
+      # The step output carries the one-line description and the multi-line changelog to the upload step.
+      - name: Read the release notes
+        id: notes
+        run: |
+          {
+            echo "description=$(cat release-notes/nexus-description.txt)"
+            echo "changelog<<RELEASE_NOTES_EOF"
+            cat release-notes/nexus-changelog.txt
+            echo "RELEASE_NOTES_EOF"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Upload to Nexus Mods
         uses: Nexus-Mods/upload-action@v1.0.0-beta.11
@@ -49,6 +76,9 @@ jobs:
           filename: OutpostResourceMap-${{ inputs.version }}.zip
           version: ${{ inputs.version }}
           display_name: Outpost Resource Map ${{ inputs.version }}
+          description: ${{ steps.notes.outputs.description }}   # the note's summary line (Nexus allows 255 characters)
+          mod_id: ${{ vars.NEXUS_MOD_ID }}
+          changelog: ${{ steps.notes.outputs.changelog }}      # the note, as plain text
           category: main
           archive_existing_version: 'true'   # the previous file moves to the old files section
           update_mod_version: 'true'         # the mod page's version follows the file's

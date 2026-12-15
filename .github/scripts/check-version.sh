@@ -10,8 +10,9 @@ set -euo pipefail
 
 : "${BASE:?BASE is not set}"
 : "${HEAD_SHA:?HEAD_SHA is not set}"
-# docs/, .ai/ (agent and developer documentation), .github/ (workflows, instructions), and Markdown files in the repository root (README.md, QA.md, CLAUDE.md ...)
-EXEMPT="${EXEMPT:-^(docs/|\\.ai/|\\.github/|[^/]+\\.md\$)}"
+# docs/, .ai/ (agent and developer documentation), .github/ (workflows, instructions), release-notes/ (the release notes), and Markdown files in the repository root (README.md, QA.md, CLAUDE.md ...)
+# Keep this list in step with EXEMPT in check-release-notes.sh.
+EXEMPT="${EXEMPT:-^(docs/|\\.ai/|\\.github/|release-notes/|[^/]+\\.md\$)}"
 BASE_REF="${BASE_REF:-origin/${BASE}}"
 FILE="src/main.cpp"
 

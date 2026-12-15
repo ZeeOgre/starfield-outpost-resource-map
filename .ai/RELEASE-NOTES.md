@@ -1,0 +1,71 @@
+# Writing release notes (instructions for the AI that writes them)
+
+This file is the brief for whoever (or whatever) writes the release notes of Outpost Resource Map. `scripts/new-release-notes.ps1` sends it to Claude together with the
+changes since the last release; the `release-notes` skill points an interactive session at it. **To change how the notes read, edit this file.** Everything below the line
+"Rules the checker enforces" is also checked by `.github/scripts/check-release-notes.sh` (a pull request cannot merge without a valid note).
+
+## Who reads the notes
+Players of Starfield who installed the mod from Nexus Mods or GitHub. Most are not programmers. They want to know what changed *for them*: what they can now see or do,
+what was broken and now works, and anything they must do (a new setting, a new requirement). The same text is the GitHub release body and (in plain text) the Nexus changelog.
+
+## What goes in
+* New features and visible improvements, described by the result for the player ("Resources now fill in the far side of the Surface Map") and not by the code.
+* Fixes to things a player could see or feel (wrong squares, crashes, freezes, low frame rate, controls that did not work).
+* New or changed settings, with the exact name and the default (for example `ringColor` in `settings.ini`, default `FFFFFF`).
+* Changed defaults or behavior that existing players will notice, said plainly ("The ring at the outpost radius is now white; it was green").
+* Requirement or compatibility changes (new SFSE or Address Library need, supported game version).
+* Known problems that still exist, when the changes make one worth warning about.
+
+## What stays out
+* Refactoring, renaming, file splits, internal caches, logging, diagnostics, build and CI changes, documentation-only changes, dev-build-only features (the hot-reload log window).
+  If a refactor had a player-visible effect (faster, uses less memory) say that effect in one short line and nothing about how.
+* Commit hashes, file names, function names and PR numbers.
+* Anything you cannot find in the input. Never invent a feature, a number or a setting. If the input is thin, write a short note; do not pad it.
+
+## Style
+* Plain words, present tense, short bullets (one sentence, two at most). Start bullets with the thing that changed or a verb ("Fixed ...", "Added ...", "The Surface Map now ...").
+* Be concrete: a number ("about 2x faster when zoomed out") only when the input supports it.
+* No marketing words, no exclamation marks, no emoji, no first person. ASCII punctuation only (straight quotes, `-` and not long dashes).
+* Group related changes into one bullet. Keep the whole note short: usually 3 to 10 bullets, never more than 20.
+* Mention a setting or key in `code` style. Do not use bold, tables, links or images (the Nexus changelog is plain text).
+
+## Format (exactly this, nothing before or after it)
+```
+---
+version: <a.b.c, the version being released>
+summary: <one plain sentence, at most 255 characters: what this version is about>
+---
+## What's new
+- ...
+## Fixes
+- ...
+## Notes
+- ...
+```
+* The two lines between the `---` markers are required. `summary` is used as the Nexus file description (Nexus allows 255 characters).
+* Use only the sections that have content, in this order: `What's new`, `Changes`, `Fixes`, `Notes`. At least one bullet in total.
+* `Notes` is for upgrade instructions and known problems; leave it out when there is nothing to say.
+* Reply with the file contents only. No code fence, no commentary, no tools.
+
+## Rules the checker enforces
+`.github/scripts/check-release-notes.sh` rejects a note that:
+* is missing, or is not named `release-notes/<version>.md`;
+* has no `version:` line equal to the release version, or no `summary:` line, or a summary longer than 255 characters;
+* has no bullet (`- ...`) in the body;
+* still contains `TODO`, `TBD`, `FIXME`, `lorem` or `<...>` placeholders;
+* is longer than 6000 characters.
+
+## Tuning checklist
+When a generated note is not what you want, change this file and run `scripts\new-release-notes.ps1 -Force`. Typical knobs: the "What stays out" list (what counts as noise),
+the style limits (bullet count, length), the examples below, and the `-Hint` text you pass on the command line for one release ("stress that the frame rate is better").
+
+## Examples of good bullets
+* Resources now fill in across the whole Surface Map, including the far side, instead of only near the camera.
+* Fixed the Surface Map showing squares only after closing and reopening it.
+* The ring at the outpost radius is now white (it was green). Change it with `ringColor` and `otherRingColor` in `settings.ini`.
+* Added a hold button for the Resources toggle on the controller.
+
+## Examples of bad bullets (do not write these)
+* Refactored depthcap.cpp and split overlay.cpp into three files.   (internal)
+* Improved performance.   (vague; say where and how much, or leave it out)
+* Fixed bug #123 in commit a1b2c3d.   (no commit ids, no issue numbers)
