@@ -29,7 +29,10 @@ namespace rs
 	bool TerrainHeightKnown(float x, float y, float* z);
 
 	// Same, with outlier heights replaced by the median of the neighbours (used to place map squares and the base circle).
-	bool TerrainHeightRobust(float x, float y, float* z);
+	bool TerrainHeightRobust(float x, float y, float* z, bool requireSupport = false);
+
+	// Even values identify completed terrain updates. Odd means the worker is writing.
+	unsigned TerrainRevision();
 
 	// The newest depth capture; DepthHidden tells whether a world point is behind the terrain in that capture (so it should not be drawn).
 	struct DepthView;

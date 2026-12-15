@@ -126,6 +126,7 @@ With the scanner open and nothing else on screen: LT toggles the Outpost panel, 
 * A planet visited for the first time scans from scratch: the log shows the first scan passes complete and the squares fill in. No resources are listed that are not there (compare with the game's own scanner).
 * Squares sit on the ground (not floating or under it) at several zoom levels; the level of detail switches cleanly with zoom.
 * While scanning, close and immediately reopen the Surface Map. Hold still for 20 seconds, then pan to the edge and back. **Squares stay aligned** while depth recovers. With verbose logging, check that deferred candidates do not replace terrain and that valid captures resume. Repeat after travel and check for old terrain.
+* Move the Surface Map cursor across a ridge and toward unscanned edges. Both rings should follow the relief without spikes or a visible seam. Check that sparse rings fall back to a complete flat circle, recover over known ground, hide under prompts and keep their configured colors. Compare the unchanged mini map.
 * A still Surface Map is cheap: the frame rate does not drop while nothing moves.
 * Compare the frame rate on the Surface Map with the mod unloaded and loaded. No `took ... ms` lines in the log.
 * The in-game HUD never disappears or flickers while the mod is loaded (a debug dump of the HUD once made the whole HUD vanish: dev-only dumpers must never dump the HUD menu).

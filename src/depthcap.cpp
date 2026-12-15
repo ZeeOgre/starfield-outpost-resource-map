@@ -164,6 +164,7 @@ namespace rs
 		// ======================= terrain height grid (lock-free table of 64x64-cell chunks) =======================
 		constexpr float kHCell = 8.f;
 		constexpr int   kTab = 256;                    // chunks per axis; a chunk is 512 m, so the table spans +/-65 km
+		std::atomic<unsigned> g_terrainRevision{ 0 };
 		std::atomic<int> g_gridGeneration{ -1 };
 		struct HChunk {
 			std::atomic<float> h[4096];
@@ -433,7 +434,11 @@ namespace rs
 			{
 				std::lock_guard publish(g_publishMu);
 				if (!Current(j)) return;
-				for (const auto& update : updates) update.cell->store(update.z, std::memory_order_relaxed);
+				if (!updates.empty()) {
+					++g_terrainRevision;
+					for (const auto& update : updates) update.cell->store(update.z, std::memory_order_relaxed);
+					++g_terrainRevision;
+				}
 			}
 			{
 				std::lock_guard g(g_selMu);
@@ -593,9 +598,11 @@ namespace rs
 		return false;
 	}
 
+	unsigned TerrainRevision() { return g_terrainRevision.load(); }
+
 	// Like TerrainHeightKnown, but a height that is far from the median of its neighbours (a bad depth sample, e.g. across a ridge edge) is replaced
 	// by that median, so a map square or the base circle is never drawn far from where it belongs.
-	bool TerrainHeightRobust(float x, float y, float* z)
+	bool TerrainHeightRobust(float x, float y, float* z, bool requireSupport)
 	{
 		float c;
 		if (!TerrainHeightKnown(x, y, &c)) return false;
@@ -607,6 +614,7 @@ namespace rs
 			h = HGet(ix + dx * 2, iy + dy * 2);   // the grid cell 2 cells away (16 m): one lookup instead of an interpolated height
 			if (std::isfinite(h)) v[n++] = h;
 		}
+		if (requireSupport && n < 4) return false;
 		if (n >= 4) {
 			std::sort(v, v + n);
 			const float med = 0.5f * (v[(n - 1) / 2] + v[n / 2]);

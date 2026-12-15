@@ -901,6 +901,99 @@ namespace rs
 			}
 		};
 
+		// Sample a closed horizontal circle. Only height can change during repair.
+		struct SurfaceRing
+		{
+			static constexpr int limit = 512;
+			float radius = 0, spacing = 0;
+			int count = 0, supported = 0, spikes = 0, filled = 0;
+			ImVec2 offsets[limit], points[limit + 1];
+			bool valid[limit + 1]{};
+			float z[limit];
+			bool terrain = false;
+
+			void SetRadius(float r)
+			{
+				if (radius == r) return;
+				radius = r;
+				// Round up to a multiple of eight, with roughly one vertex per grid cell.
+				constexpr float tau = 6.283185307f;
+				count = 8 * static_cast<int>(std::clamp(std::ceil(tau * r / 64.f), 9.f, limit / 8.f));
+				spacing = tau * r / count;
+				for (int i = 0; i < count; ++i) {
+					const float angle = tau * i / count;
+					offsets[i] = { r * std::cos(angle), r * std::sin(angle) };
+				}
+			}
+
+			bool Repair()
+			{
+				supported = spikes = filled = 0;
+				// Reject isolated excursions with agreeing shoulders, including across the seam.
+				// A sustained step or slope has no matching pair of shoulders.
+				bool reject[limit]{};
+				for (int i = 0; i < count; ++i) {
+					if (!std::isfinite(z[i])) continue;
+					const float left = z[(i + count - 1) % count];
+					if (!std::isfinite(left)) continue;
+					for (int width = 1; width <= 2; ++width) {
+						const float right = z[(i + width) % count];
+						if (!std::isfinite(right) || std::fabs(right - left) > 12.f) continue;
+						const float low = std::min(left, right) - 12.f, high = std::max(left, right) + 12.f;
+						const float last = z[(i + width - 1) % count];
+						if ((z[i] > high && last > high) || (z[i] < low && last < low)) {
+							reject[i] = reject[(i + width - 1) % count] = true;
+							break;
+						}
+					}
+				}
+				int start = -1;
+				for (int i = 0; i < count; ++i) {
+					if (reject[i]) { z[i] = NAN; ++spikes; }
+					if (std::isfinite(z[i])) { ++supported; start = i; }
+				}
+				if (supported * 10 < count * 9) return false;
+				int prev = start;
+				for (int i = start + 1; i <= start + count; ++i) {
+					const float end = z[i % count];
+					if (!std::isfinite(end)) continue;
+					const int missing = i - prev - 1;
+					const float begin = z[prev % count];
+					if (missing) {
+						if (missing * spacing > 24.f || std::fabs(end - begin) > 12.f + missing * spacing) return false;
+						for (int k = 1; k <= missing; ++k)
+							z[(prev + k) % count] = begin + (end - begin) * k / (missing + 1);
+						filled += missing;
+					} else if (std::fabs(end - begin) > std::max(32.f, 4.f * spacing)) {
+						return false; // unresolved discontinuity: avoid a vertical streak
+					}
+					prev = i;
+				}
+				return true;
+			}
+
+			void Sample(float x, float y)
+			{
+				for (int i = 0; i < count; ++i) {
+					const auto& d = offsets[i];
+					if (!TerrainHeightRobust(x + d.x, y + d.y, &z[i], true)) z[i] = NAN;
+				}
+				terrain = Repair();
+			}
+
+			void Project(const Proj& pr, float x, float y, float plane)
+			{
+				for (int i = 0; i < count; ++i) {
+					const auto& d = offsets[i];
+					auto& p = points[i];
+					valid[i] = pr.Project(x + d.x, y + d.y, terrain ? z[i] : plane, p)
+						&& std::isfinite(p.x) && std::isfinite(p.y);
+				}
+				points[count] = points[0];
+				valid[count] = valid[0];
+			}
+		};
+
 		// Where the mouse cursor points on the terrain: casts a ray through the cursor pixel using the game's own projection and
 		// walks it down until it meets the terrain height grid. Returns false if the cursor is outside the window or over unseen terrain.
 		bool CursorGround(const SMCamera& cam, float W, float H, float* gx, float* gy, bool reuseView, const std::shared_ptr<const DepthView>& depth)
@@ -1227,7 +1320,7 @@ namespace rs
 				if (pointSource != lastPointSource) { RS_VERBOSE_LOG("surface rings: pointSource=%s center=(%.1f,%.1f) planeZ=%.1f", pointSource == 1 ? "cursor-ground" : pointSource == 2 ? "held-same-view" : pointSource == 3 ? "prompt-held" : "map-center", bx, by, cam.tz); lastPointSource = pointSource; }
 			}
 			{
-				// Smooth the cursor point; draw the rings in one flat plane so terrain relief cannot warp them.
+				// Keep the existing smoothed XY center for rings, coordinates and area queries.
 				static bool s_have = false;
 				static float s_bx = 0, s_by = 0;
 				if (s_have && continuousView) {
@@ -1239,36 +1332,50 @@ namespace rs
 				}
 				const float radii[] = { RingRadius(g_overlayInner, false), RingRadius(g_overlayOuter, true) };
 				const float ringZ = cam.tz;
-				// The flat ring projects identically until its centre, radius or camera changes.
-				static const auto unitCircle = [] {
-					std::array<ImVec2, 73> unit{};
-					for (int k = 0; k < 72; ++k) {
-						const float angle = 6.2831853f * k / 72.f;
-						unit[k] = { std::cos(angle), std::sin(angle) };
-					}
-					unit[72] = unit[0];
-					return unit;
-				}();
-				struct RingProjection { float radius{}; ImVec2 points[73]; bool valid[73]{}; };
-				static RingProjection cached[2];
-				const bool reuse = s_have && continuousView && camSame && bx == s_bx && by == s_by;
-				unsigned drawnMask = 0;
+				static SurfaceRing cached[2];
+				static unsigned sampledRevision = 0;
+				static DWORD sampledAt = 0, lastReport = 0;
+				static float centerZ = NAN;
+				static bool retry = false;
 				const bool blocked = g_menuBlocksMap.load();
+				const bool sameCenter = s_have && continuousView && bx == s_bx && by == s_by;
+				const bool sameRadii = cached[0].radius == radii[0] && cached[1].radius == radii[1];
+				const unsigned revision = TerrainRevision();
+				const bool refresh = !sameCenter || !sameRadii || retry ||
+					(revision != sampledRevision && (!sampledRevision || !camSame || tickNow - sampledAt >= 1000));
+				if (!blocked && refresh) {
+					// Never wait on the worker or join samples from two different grid updates.
+					centerZ = NAN;
+					for (int i = 0; i < 2; ++i) {
+						auto& ring = cached[i];
+						ring.SetRadius(radii[i]);
+						if (!(revision & 1u)) ring.Sample(bx, by);
+					}
+					if (!(revision & 1u)) TerrainHeightRobust(bx, by, &centerZ, true);
+					retry = (revision & 1u) || TerrainRevision() != revision || MapGeneration() != mapGeneration;
+					if (retry) {
+						for (auto& ring : cached) ring.terrain = false;
+						centerZ = NAN;
+					} else {
+						sampledRevision = revision;
+						sampledAt = tickNow;
+						if (VerboseLogsEnabled() && (!lastReport || tickNow - lastReport >= 5000)) {
+							lastReport = tickNow;
+							for (const auto& ring : cached)
+								RS_VERBOSE_LOG("surface ring terrain: radius=%.2f mode=%s supported=%d/%d spikes=%d filled=%d revision=%u",
+									ring.radius, ring.terrain ? "terrain" : "flat", ring.supported, ring.count, ring.spikes, ring.terrain ? ring.filled : 0, revision);
+						}
+					}
+				}
+				unsigned drawnMask = 0;
 				for (int pass = 0; !blocked && pass < 2; ++pass) {
 					const int ri = MatchesBeacon(radii[0]) ? 1 - pass : pass;
 					auto& ring = cached[ri];
 					const float R = radii[ri];
-					if (!reuse || R != ring.radius) {
-						ring.radius = R;
-						for (int k = 0; k <= 72; ++k) {
-							auto& p = ring.points[k];
-							ring.valid[k] = pr.Project(bx + R * unitCircle[k].x, by + R * unitCircle[k].y, ringZ, p)
-								&& std::isfinite(p.x) && std::isfinite(p.y);
-						}
-					}
-					for (int first = 0; first < 73;) {
+					if (refresh || !camSame) ring.Project(pr, bx, by, ringZ);
+					for (int first = 0; first <= ring.count;) {
 						int end = first;
-						while (end < 73 && ring.valid[end]) ++end;
+						while (end <= ring.count && ring.valid[end]) ++end;
 						if (end - first > 1) {
 							dl->AddPolyline(ring.points + first, end - first, RingColor(R, 230), ImDrawFlags_None, ri == 0 ? 2.f : 1.5f);
 							drawnMask |= 1u << ri;
@@ -1278,10 +1385,10 @@ namespace rs
 				}
 				static unsigned lastMask = ~0u;
 				if (drawnMask != lastMask) { RS_VERBOSE_LOG("surface rings: projectedDrawMask=%u menuBlocked=%d planeZ=%.1f cameraDistance=%.1f", drawnMask, g_menuBlocksMap.load() ? 1 : 0, ringZ, cam.dist); lastMask = drawnMask; }
-				// Keep the crosshair at the same fixed map-plane height as the rings.
+				// Project the existing center onto supported ground when available.
 				s_bx = bx; s_by = by; s_have = !blocked;
 				ImVec2 ctr;
-				if (!g_menuBlocksMap && pr.Project(bx, by, ringZ, ctr)) {
+				if (!g_menuBlocksMap && pr.Project(bx, by, std::isfinite(centerZ) ? centerZ : ringZ, ctr)) {
 					dl->AddLine(ImVec2(ctr.x - 9, ctr.y), ImVec2(ctr.x + 9, ctr.y), IM_COL32(255, 255, 255, 230), 2.f);
 					dl->AddLine(ImVec2(ctr.x, ctr.y - 9), ImVec2(ctr.x, ctr.y + 9), IM_COL32(255, 255, 255, 230), 2.f);
 				}
