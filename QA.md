@@ -141,7 +141,7 @@ Seen before: squares scattered across the screen after a quick reopen.
 ## 9. Packaging and release (only if you touched these)
 
 * Release build compiles with no warnings. The zip contains exactly what is described in `release/README.txt` (one `Data` folder, forward-slash paths, licenses present), and Mod Organizer 2 installs it without a warning.
-* Version numbers match everywhere (`src/main.cpp`, README, Nexus page, release notes).
+* The version is written only in the `VERSION` file; the release note `release-notes/<version>.md` exists and matches it.
 * The README, `release/README.txt` and `release/nexus-page.md` describe the behavior as it is now (button names, keys, the controller table, the `pad_*` keys). Screenshots in them still match.
 * No test data, no screenshots larger than 8 MB (the Nexus image limit).
 * **A push to `main` runs the release workflow** (build, GitHub release, Nexus upload): never push to `main` yourself; open a PR from a branch.

@@ -14,7 +14,7 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$Version,                # default: the version in src\main.cpp
+    [string]$Version,                # default: the version in the VERSION file
     [string]$Since,                  # a tag or commit to compare with; default: the newest release tag below this version
     [string]$Hint,                   # extra advice for the writer, for this run only
     [string]$Model,                  # passed to `claude --model` (default: the CLI's own default)
@@ -29,9 +29,8 @@ try { [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false) } 
 
 # ---- the version being released
 if (-not $Version) {
-    $m = [regex]::Match((Get-Content src\main.cpp -Raw), 'Pack\(\s*(\d+),\s*(\d+),\s*(\d+),\s*\d+\s*\)')
-    if (-not $m.Success) { throw "Pack(a, b, c, d) was not found in src/main.cpp" }
-    $Version = "$($m.Groups[1].Value).$($m.Groups[2].Value).$($m.Groups[3].Value)"
+    $Version = (Get-Content VERSION -Raw).Trim()
+    if ($Version -notmatch '^\d+\.\d+\.\d+$') { throw "The VERSION file must hold one version like 1.2.0 (found '$Version')" }
 }
 $notesDir = Join-Path $repo "release-notes"
 $out = Join-Path $notesDir "$Version.md"

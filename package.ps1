@@ -1,11 +1,14 @@
 # Builds the plugin and creates the release zip: dist\OutpostResourceMap-<version>.zip
+# The version defaults to the one in the VERSION file (the only place it is written); -Version only changes the name of the zip.
 # Usage (from the repo folder):  powershell -ExecutionPolicy Bypass -File package.ps1 [-Version 1.1.0] [-Deps ..\deps]
 param(
-    [string]$Version = "1.2.0",
+    [string]$Version = "",
     [string]$Deps = "..\deps"
 )
 $ErrorActionPreference = "Stop"
 Set-Location $PSScriptRoot
+if (-not $Version) { $Version = (Get-Content VERSION -Raw).Trim() }
+if ($Version -notmatch '^\d+\.\d+\.\d+$') { throw "The version must be like 1.2.0 (found '$Version'); it comes from the VERSION file." }
 
 # use cmake from PATH, or the copy that ships with Visual Studio
 $cmake = (Get-Command cmake -ErrorAction SilentlyContinue).Source

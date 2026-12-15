@@ -13,7 +13,7 @@
 #         nexus-changelog.txt    the changelog on Nexus Mods (plain text: no Markdown marks)
 #   BASE=main HEAD_SHA=<sha> .github/scripts/check-release-notes.sh
 #       pull request mode (used by .github/workflows/release-notes-check.yml): when the change is more than documentation or repository configuration,
-#       release-notes/<version>.md must exist in the head commit, where <version> is the one in src/main.cpp. Optional: EXEMPT, BASE_REF.
+#       release-notes/<version>.md must exist in the head commit, where <version> is the one in the VERSION file. Optional: EXEMPT, BASE_REF.
 # Exit code 0 when everything is fine, 1 with the reasons otherwise.
 set -euo pipefail
 
@@ -34,10 +34,7 @@ problem() {   # problem "message" [file]
 }
 ok() { if [ -n "${GITHUB_ACTIONS:-}" ]; then echo "::notice title=Release notes::$1"; else echo "$1"; fi; }
 
-# the first "Pack(a, b, c, d)" with numbers in main.cpp: prints "a.b.c" (nothing when there is none)
-read_version() {
-	sed -nE 's/.*Pack\( *([0-9]+), *([0-9]+), *([0-9]+), *[0-9]+ *\).*/\1.\2.\3/p' | head -n 1
-}
+. "$(dirname "${BASH_SOURCE[0]}")/version.sh"   # version_at REV: the version in the VERSION file as of a revision
 
 # ---- the parts of a note. All of them read the file with the line endings removed.
 note_clean() { tr -d '\r' < "$1" | sed '1s/^\xEF\xBB\xBF//'; }
@@ -128,8 +125,8 @@ if [ -z "$others" ]; then
 	exit 0
 fi
 
-version="$(git show "${HEAD_SHA}:src/main.cpp" | read_version)"
-if [ -z "$version" ]; then problem "Could not find the version (Pack(a, b, c, d)) in src/main.cpp on this branch." "src/main.cpp"; exit 1; fi
+version="$(version_at "${HEAD_SHA}")"
+if [ -z "$version" ]; then problem "Could not find the version in the VERSION file on this branch (it must hold one line like 1.2.0)." "VERSION"; exit 1; fi
 rel="release-notes/${version}.md"
 if ! git cat-file -e "${HEAD_SHA}:${rel}" 2>/dev/null; then
 	problem "This pull request changes more than documentation, so version ${version} needs a release note, and ${rel} does not exist. Run scripts/new-release-notes.ps1 and commit the file (the format is in .ai/RELEASE-NOTES.md)." "$rel"

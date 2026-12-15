@@ -12,7 +12,7 @@ that changes more than documentation cannot merge without one.
 file format, examples). Do not keep a second copy of those rules here: when the user wants the writing tuned, they edit that file.
 
 ## Write a new note
-1. Find the version: `Pack(a, b, c, d)` in `src/main.cpp` (`a.b.c`).
+1. Find the version: the one line in the `VERSION` file at the repository root (`a.b.c`).
 2. Fastest: run `powershell -ExecutionPolicy Bypass -File scripts/new-release-notes.ps1` (add `-Hint "..."` for advice that only applies to this release, `-Force` to replace an existing note, `-ShowPrompt` to see what the AI is given).
 3. Or write it yourself in this session: read `git log --no-merges <previous release tag>..HEAD` (the previous tag is the newest `v*` tag below this version) and the changes to `release/settings.ini` and `release/controls.ini`, then write `release-notes/<version>.md` in the format from `.ai/RELEASE-NOTES.md`. Only describe what the commits actually show.
 4. Check it: `bash .github/scripts/check-release-notes.sh --version <version>` must print that the note is valid (it is the same check the pull request runs).

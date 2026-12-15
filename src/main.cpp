@@ -5,12 +5,13 @@
 #include "log.h"
 #include "core_api.h"
 #include "sfse_abi.h"
+#include "version.h"
 
-extern "C" __declspec(dllexport) constinit rs::sfse::PluginVersionData SFSEPlugin_Version = rs::sfse::MakeVersionData("Outpost Resource Map", rs::sfse::Pack(1, 2, 0, 0));
+extern "C" __declspec(dllexport) constinit rs::sfse::PluginVersionData SFSEPlugin_Version = rs::sfse::MakeVersionData("Outpost Resource Map", rs::kPluginVersion);
 
 extern "C" __declspec(dllexport) bool SFSEPlugin_Load(const void* sfse)
 {
-	rs::Log("---- Outpost Resource Map 1.2.0 loading (exe base %p)", (void*)GetModuleHandleW(nullptr));
+	rs::Log("---- Outpost Resource Map " RS_VERSION_STRING " loading (exe base %p)", (void*)GetModuleHandleW(nullptr));
 	if (!rs::CoreStart(sfse, true, nullptr)) {
 		// The hooks were unwound, but the per-frame SFSE task is registered and lives in this module, so the DLL must stay loaded:
 		// report success to SFSE instead of letting it unload code the game thread still calls.

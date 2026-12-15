@@ -183,7 +183,7 @@ The `scripts/` folder has PowerShell helpers (run them from the repo folder with
 | `install-dev.ps1` | Builds the hot reload build and installs its loader. When the loader is already installed it only rebuilds the core, which works while the game runs: press `F11` to load it. |
 | `uninstall.ps1` | Removes the plugin: `-Kind release`, `-Kind dev` or `-Kind all` (the default). `-RemoveSettings` also deletes `controls.ini` and the other saved files; `-Force` tries while the game runs. |
 | `new-release-notes.ps1` | Writes `release-notes/<version>.md` for the current version with AI (the Claude Code CLI) from the changes since the last release. `-Hint "..."` adds advice for one release, `-Force` replaces a note, `-ShowPrompt` prints the prompt without calling the AI. |
-| `bump-version.ps1` | Sets the version everywhere it is written: `-Version 1.2.0`, or `-Bump major\|minor\|patch`. `-Check` lists places that disagree. A version that is not higher is refused unless `-Force` is given. |
+| `bump-version.ps1` | Sets the version, which is written in one place only, the `VERSION` file: `-Version 1.2.0`, or `-Bump major\|minor\|patch`. `-Check` prints it. A version that is not higher is refused unless `-Force` is given. |
 
 The game folder is found from Steam; pass `-GameDir <folder>` or set `STARFIELD_DIR` if it is somewhere else.
 
@@ -191,7 +191,7 @@ The game folder is found from Steam; pass `-GameDir <folder>` or set `STARFIELD_
 From the repo folder, run:
 
 ```
-powershell -ExecutionPolicy Bypass -File package.ps1 -Version 1.2.0
+powershell -ExecutionPolicy Bypass -File package.ps1
 ```
 
 This builds the plugin and creates **`dist/OutpostResourceMap-<version>.zip`**. The zip contains:
@@ -207,13 +207,13 @@ README.txt                               <- short player instructions (edit rele
 What to do with it:
 - **Install it yourself:** extract the zip into your Starfield folder (or install it with a mod manager) and start the game with `sfse_loader.exe`.
 - **Publish it:** upload the zip as the main file on the mod's Nexus Mods page, or attach it to a GitHub release. Players install it the same way.
-- **Version number:** the `-Version` option only names the zip. The version inside the plugin is set in `src/main.cpp`, so change it there first.
+- **Version number:** it is written once, in the `VERSION` file at the repository root (`scripts\bump-version.ps1` edits it). CMake compiles it into the plugin and `package.ps1` names the zip from it; the `-Version` option only renames the zip.
 
 ### Automatic releases
 The workflow in `.github/workflows/release.yml` does this on GitHub. Every time a branch is merged into `main` (or `master`), it
 builds the plugin and publishes a release with the zip attached. The release is tagged `v<version>`, using the version in
-`src/main.cpp`; if that tag already exists, a build number is added (for example `v1.1.0-12`). To publish a new numbered
-version, raise the version in `src/main.cpp` before merging (`scripts\bump-version.ps1` does it everywhere).
+the `VERSION` file; if that tag already exists, a build number is added (for example `v1.1.0-12`). To publish a new numbered
+version, raise the version in the `VERSION` file before merging (`scripts\bump-version.ps1` does it).
 
 A merge that does not raise the version (a documentation change, for example, which the pull request version check allows) publishes nothing: the first job of the
 workflow compares the version before and after the push and stops there. Run the workflow by hand from the Actions tab (Release > Run workflow) to build and upload
@@ -226,7 +226,7 @@ the notes (audience, what to leave out, length, examples) is in `.ai/RELEASE-NOT
 lets a Claude Code session do the same.
 
 The note is required in two places. The pull request check `Release notes present` (`.github/workflows/release-notes-check.yml`, `.github/scripts/check-release-notes.sh`) fails when a change
-more than documentation has no valid note for the version in `src/main.cpp`; make it block merging under Settings > Branches > branch protection rule for `main` > Require status checks. The release
+more than documentation has no valid note for the version in `VERSION`; make it block merging under Settings > Branches > branch protection rule for `main` > Require status checks. The release
 workflow checks it again before building and publishes it: the GitHub release body is the note, and Nexus Mods gets the one-line summary as the file description and the note as the changelog.
 The Nexus upload needs the repository variable `NEXUS_MOD_ID` (the number in the mod page's URL) in addition to `NEXUS_FILE_ID` and the `NEXUSMODS_API_KEY` secret.
 

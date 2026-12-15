@@ -1,6 +1,17 @@
 cmake_minimum_required(VERSION 3.24)
 project(OutpostResourceMap LANGUAGES C CXX)
 
+# The plugin version is written once, in the VERSION file (a.b.c). It is compiled in as RS_VERSION_MAJOR/MINOR/PATCH (see src/version.h); a change to the file re-runs CMake.
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/VERSION")
+file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/VERSION" RS_VERSION_LINE LIMIT_COUNT 1)
+string(STRIP "${RS_VERSION_LINE}" RS_VERSION_LINE)
+if(NOT RS_VERSION_LINE MATCHES "^([0-9]+)\\.([0-9]+)\\.([0-9]+)$")
+  message(FATAL_ERROR "VERSION must hold one version like 1.2.0, found '${RS_VERSION_LINE}'")
+endif()
+set(RS_VERSION_MAJOR ${CMAKE_MATCH_1})
+set(RS_VERSION_MINOR ${CMAKE_MATCH_2})
+set(RS_VERSION_PATCH ${CMAKE_MATCH_3})
+
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded")
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -62,7 +73,8 @@ endif()
 
 foreach(T IN LISTS PLUGIN_TARGETS)
   target_include_directories(${T} PRIVATE src ${DEPS}/imgui ${DEPS}/imgui/backends ${DEPS}/minhook/include)
-  target_compile_definitions(${T} PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS)
+  target_compile_definitions(${T} PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS
+    RS_VERSION_MAJOR=${RS_VERSION_MAJOR} RS_VERSION_MINOR=${RS_VERSION_MINOR} RS_VERSION_PATCH=${RS_VERSION_PATCH})
   target_link_libraries(${T} PRIVATE d3d12 dxgi d3dcompiler dwmapi)
   target_compile_options(${T} PRIVATE /utf-8 /MP)
 endforeach()

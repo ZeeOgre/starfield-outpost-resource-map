@@ -30,8 +30,7 @@ namespace rs::sfse
 	};
 	static_assert(sizeof(PluginVersionData) == 0x25C);
 
-	// The version of record is the Pack(a, b, c, d) call in src/main.cpp (the release workflow, the pull request version check and scripts/bump-version.ps1 read it there);
-	// the hot-reload stub repeats it in src/dev/stub.cpp (bump-version.ps1 keeps the two in step).
+	// The version comes from the VERSION file at the repository root (see version.h); callers pass rs::kPluginVersion.
 	constexpr PluginVersionData MakeVersionData(const char* name, std::uint32_t version)
 	{
 		PluginVersionData d{};

@@ -5,13 +5,14 @@
 #include "core_path.h"
 #include "log.h"
 #include "sfse_abi.h"
+#include "version.h"
 
 #include <windows.h>
 #include <cstdint>
 #include <cwchar>
 #include <string>
 
-extern "C" __declspec(dllexport) constinit rs::sfse::PluginVersionData SFSEPlugin_Version = rs::sfse::MakeVersionData("Outpost Resource Map (hot reload)", rs::sfse::Pack(1, 2, 0, 0));   // 1.2.0
+extern "C" __declspec(dllexport) constinit rs::sfse::PluginVersionData SFSEPlugin_Version = rs::sfse::MakeVersionData("Outpost Resource Map (hot reload)", rs::kPluginVersion);
 
 namespace
 {
