@@ -47,6 +47,7 @@ namespace rs
 		std::atomic<bool> g_smEnabled{ true };
 		bool  g_mapCoordinates = false, g_coordinateDMS = false;
 		float g_miniInner = 0.f, g_miniOuter = -1.f, g_overlayInner = 0.f, g_overlayOuter = -1.f;
+		unsigned g_ringRGB = 0xFFFFFF, g_otherRingRGB = 0xFFDC3C;   // settings.ini ringColor / otherRingColor (white / the old yellow by default)
 	}
 	using namespace ov;
 
@@ -120,7 +121,8 @@ namespace rs
 		}
 		ImU32 RingColor(float radius, int alpha)
 		{
-			return MatchesBeacon(radius) ? IM_COL32(70, 230, 90, alpha) : IM_COL32(255, 220, 60, alpha);
+			const unsigned rgb = MatchesBeacon(radius) ? g_ringRGB : g_otherRingRGB;
+			return IM_COL32((rgb >> 16) & 0xFF, (rgb >> 8) & 0xFF, rgb & 0xFF, alpha);
 		}
 		// Once per frame, from DrawUI: re-resolves the rings when the beacon radius or a configured ring changes (and logs them).
 		void RefreshRingState()
@@ -138,8 +140,8 @@ namespace rs
 				const float radius = RingRadius(configured[i]);
 				const char* source = configured[i] == 0 ? "disabled" : configured[i] != -1.f ? "configured"
 					: current.live ? "live-beacon-base-record" : "fallback-read-unavailable";
-				Log("rings: %s configured=%g resolved=%gm source=%s color=%s", names[i], configured[i], radius, source,
-					MatchesBeacon(radius) ? "green" : "yellow");
+				Log("rings: %s configured=%g resolved=%gm source=%s color=%06X", names[i], configured[i], radius, source,
+					MatchesBeacon(radius) ? g_ringRGB : g_otherRingRGB);
 			}
 			std::copy(configured, configured + 4, previous);
 			logged = true;

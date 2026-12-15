@@ -25,20 +25,23 @@ namespace
 		bool panel = false, mini = false, surface = true; float zoom = -1.f;
 		float miniInner = 0.f, miniOuter = -1.f, overlayInner = 0.f, overlayOuter = -1.f;
 		bool verbose = false, gameColors = true, mapCoordinates = false, coordinateDMS = false, biome = false;
+		unsigned ringRGB = 0xFFFFFF, otherRingRGB = 0xFFDC3C;   // 0xRRGGBB
 		bool operator==(const Settings& o) const
 		{
 			return panel == o.panel && mini == o.mini && surface == o.surface && std::fabs(zoom - o.zoom) < 0.01f
 				&& miniInner == o.miniInner && miniOuter == o.miniOuter && overlayInner == o.overlayInner && overlayOuter == o.overlayOuter
-				&& verbose == o.verbose && gameColors == o.gameColors && mapCoordinates == o.mapCoordinates && coordinateDMS == o.coordinateDMS && biome == o.biome;
+				&& verbose == o.verbose && gameColors == o.gameColors && mapCoordinates == o.mapCoordinates && coordinateDMS == o.coordinateDMS && biome == o.biome
+				&& ringRGB == o.ringRGB && otherRingRGB == o.otherRingRGB;
 		}
 	};
 Settings g_savedSettings;
-	Settings CurrentSettings() { return { g_panelOn, g_miniVisible, g_smEnabled, g_zoomMini, g_miniInner, g_miniOuter, g_overlayInner, g_overlayOuter, VerboseLogsEnabled(), UseGameResourceColors(), g_mapCoordinates, g_coordinateDMS, BiomeOverlayEnabled() }; }
+	Settings CurrentSettings() { return { g_panelOn, g_miniVisible, g_smEnabled, g_zoomMini, g_miniInner, g_miniOuter, g_overlayInner, g_overlayOuter, VerboseLogsEnabled(), UseGameResourceColors(), g_mapCoordinates, g_coordinateDMS, BiomeOverlayEnabled(), g_ringRGB, g_otherRingRGB }; }
 	void ApplySettings(const Settings& s)
 	{
 		g_panelOn = s.panel; g_miniVisible = s.mini; g_smEnabled = s.surface; g_zoomMini = s.zoom;
 		g_miniInner = s.miniInner; g_miniOuter = s.miniOuter; g_overlayInner = s.overlayInner; g_overlayOuter = s.overlayOuter;
 		g_mapCoordinates = s.mapCoordinates; g_coordinateDMS = s.coordinateDMS;
+		g_ringRGB = s.ringRGB; g_otherRingRGB = s.otherRingRGB;
 		SetUseGameResourceColors(s.gameColors);
 		SetBiomeOverlay(s.biome);
 		SetVerboseLogs(s.verbose);
@@ -79,6 +82,27 @@ Settings g_savedSettings;
 		s.*M = r;
 		return true;
 	}
+	// A color is six hex digits (RRGGBB, optionally after # or 0x) or one of a few names. Anything else is invalid and keeps the default.
+	template <unsigned Settings::* M> bool ParseColor(Settings& s, const std::string& v)
+	{
+		static const struct { const char* name; unsigned rgb; } kNames[] = {
+			{ "white", 0xFFFFFF }, { "yellow", 0xFFDC3C }, { "green", 0x46E65A }, { "red", 0xFF4646 }, { "blue", 0x4696FF },
+			{ "cyan", 0x3CE6E6 }, { "magenta", 0xE650E6 }, { "orange", 0xFF9632 }, { "black", 0x000000 } };
+		std::string t;
+		for (char c : v) t += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+		for (const auto& n : kNames) if (t == n.name) { s.*M = n.rgb; return true; }
+		if (!t.empty() && t[0] == '#') t.erase(0, 1);
+		else if (t.size() > 2 && t[0] == '0' && t[1] == 'x') t.erase(0, 2);
+		if (t.size() != 6 || t.find_first_not_of("0123456789abcdef") != std::string::npos) return false;
+		s.*M = static_cast<unsigned>(std::strtoul(t.c_str(), nullptr, 16));
+		return true;
+	}
+	template <unsigned Settings::* M> void WriteColor(std::ostream& o, const Settings& s)
+	{
+		const auto flags = o.flags();
+		o << std::uppercase << std::hex << std::setw(6) << std::setfill('0') << (s.*M & 0xFFFFFF);
+		o.flags(flags); o << std::setfill(' ') << std::dec;
+	}
 	template <float Settings::* M> void WriteFloat(std::ostream& o, const Settings& s) { o << s.*M; }
 	bool ParseFormat(Settings& s, const std::string& v)
 	{
@@ -99,6 +123,8 @@ Settings g_savedSettings;
 		{ "miniMapOuterRing", ParseRing<&Settings::miniOuter>, WriteFloat<&Settings::miniOuter> },
 		{ "overlayInnerRing", ParseRing<&Settings::overlayInner>, WriteFloat<&Settings::overlayInner> },
 		{ "overlayOuterRing", ParseRing<&Settings::overlayOuter>, WriteFloat<&Settings::overlayOuter> },
+		{ "ringColor", ParseColor<&Settings::ringRGB>, WriteColor<&Settings::ringRGB> },
+		{ "otherRingColor", ParseColor<&Settings::otherRingRGB>, WriteColor<&Settings::otherRingRGB> },
 		{ "VerboseLogs", ParseFlag<&Settings::verbose>, WriteFlag<&Settings::verbose> },
 		{ "UseGameResourceColors", ParseFlag<&Settings::gameColors>, WriteFlag<&Settings::gameColors> },
 		{ "mapCoordinates", ParseFlag<&Settings::mapCoordinates>, WriteFlag<&Settings::mapCoordinates> },

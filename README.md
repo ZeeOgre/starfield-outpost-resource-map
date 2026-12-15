@@ -59,6 +59,8 @@ miniMapInnerRing=0
 miniMapOuterRing=-1
 overlayInnerRing=0
 overlayOuterRing=-1
+ringColor=FFFFFF
+otherRingColor=FFDC3C
 miniMapZoom=-1
 VerboseLogs=0
 UseGameResourceColors=1
@@ -67,10 +69,10 @@ mapCoordinates=0
 coordinateFormat=radians
 ```
 
-New installs use one green ring at the loaded outpost radius on each map. Existing INI values take precedence.
+New installs use one white ring at the loaded outpost radius on each map. Existing INI values take precedence.
 For either ring, use 0 to hide it, -1 for the live radius, or a positive distance in metres.
 The plugin reads OutpostBuildAreaRadius (0x63FC5) from OutpostBeaconActivator (0x2C60E9), including loaded overrides.
-A matching radius is green. Other radii are yellow. If the read fails, automatic rings use 250 m in yellow.
+A ring at the live outpost radius uses `ringColor` (white by default). Rings at any other radius use `otherRingColor` (yellow by default). Both take six hex digits (`RRGGBB`, for example `46E65A` for the old green), or one of: white, yellow, green, red, blue, cyan, magenta, orange, black. An invalid value keeps the default. If the read fails, automatic rings use 250 m and `otherRingColor`.
 This reads the base record only. Placed-beacon modifiers and curve-backed values are unsupported.
 
 For example, set overlayInnerRing=150 and overlayOuterRing=400 for two Surface Map rings.

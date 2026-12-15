@@ -22,6 +22,7 @@ namespace rs::ov
 	extern std::atomic<bool> g_smEnabled;  // draw resources over the in-game Surface Map (also switched by the game-menu button on the UI thread)
 	extern bool  g_mapCoordinates, g_coordinateDMS;
 	extern float g_miniInner, g_miniOuter, g_overlayInner, g_overlayOuter;
+	extern unsigned g_ringRGB, g_otherRingRGB;   // ring colors as 0xRRGGBB: the ring at the outpost radius, and rings at any other radius
 
 	// ---- settings.cpp
 	void LoadSettings();             // read settings.ini (writes the defaults when it is missing) and apply it
