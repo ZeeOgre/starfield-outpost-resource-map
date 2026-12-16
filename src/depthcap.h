@@ -10,6 +10,10 @@ namespace rs
 	bool InstallDepthTracking();
 	// Retire pre-resize candidates without releasing any pending GPU-copy reference.
 	void DepthBeginResize();
+	// Current depth texture creation serial (monotonic across created depth resources).
+	UINT64 DepthCurrentSerial();
+	// Retire depth candidates created before `minSerial`, preserving textures created at or after it.
+	void DepthRetireBefore(UINT64 minSerial);
 	// End a map session without losing validated same-world terrain.
 	void DepthClose();
 

@@ -756,6 +756,22 @@ namespace rs
 		RS_VERBOSE_LOG("depth retirement: ResizeBuffers boundary; exclude serials below %llu (in-flight references retained until completion)", static_cast<unsigned long long>(g_minResourceSerial));
 	}
 
+	UINT64 DepthCurrentSerial()
+	{
+		std::lock_guard g(g_mu);
+		return g_resourceSerial;
+	}
+
+	void DepthRetireBefore(UINT64 minSerial)
+	{
+		std::lock_guard g(g_mu);
+		if (minSerial <= g_minResourceSerial) return;
+		g_minResourceSerial = minSerial;
+		g_lastNearCreation = 0;
+		{ std::lock_guard publish(g_publishMu); ++g_outputEpoch; }
+		RS_VERBOSE_LOG("depth retirement: swapchain boundary; exclude serials below %llu (in-flight references retained until completion)", static_cast<unsigned long long>(g_minResourceSerial));
+	}
+
 	void DepthClose()
 	{
 		if (!g_open) return;

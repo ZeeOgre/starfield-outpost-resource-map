@@ -176,6 +176,125 @@ Copy `build-dev/dev/OutpostResourceMap.dll` (a small loader) into `Starfield/Dat
 a couple of seconds; `F11` forces a reload. The reload messages are in the log file. This build is for development only;
 the release zip never contains the loader.
 
+### Building on Linux (cross-compiling for Windows / Proton)
+The plugin uses MSVC SEH (`__try`/`__except`), WRL (`<wrl/client.h>`), and the Windows D3D12 SDK, so MinGW is not supported. Cross-compiling from Linux uses `clang-cl`, `lld-link`, `cmake`, `ninja`, and the Microsoft CRT + Windows SDK via `xwin`.
+
+**1. Install the tools.**
+- With Homebrew on Linux (works on immutable distros such as Bazzite or Silverblue as well):
+  ```bash
+  brew install cmake ninja llvm lld xwin
+  ```
+- Or install `cmake`, `ninja`, `clang` (`clang-cl`), `lld` (`lld-link`), and `llvm` (`llvm-lib`, `llvm-rc`) via your distribution's package manager, plus `xwin` (for example `cargo install xwin`).
+
+**2. Fetch the libraries and Windows SDK/CRT.**
+Complete step 1 under **Building from source** (`../deps/imgui` at `2a38b6d` and `../deps/minhook` at `1e2fe86`), then run `xwin` from the repo folder to unpack the x64 CRT and Windows SDK into `../deps/xwin` (`--accept-license` accepts the Microsoft Visual Studio / Windows SDK license):
+
+```bash
+xwin --accept-license --cache-dir ../deps/.xwin-cache --arch x86_64 splat --output ../deps/xwin
+```
+
+**3. Create a CMake toolchain file.** Put `clang-cl-msvc.cmake` in `../deps/` (outside the repository):
+
+```cmake
+set(CMAKE_SYSTEM_NAME Windows)
+set(CMAKE_SYSTEM_PROCESSOR AMD64)
+
+set(_LLVM_HINTS
+  "/home/linuxbrew/.linuxbrew/opt/llvm/bin"
+  "/usr/bin"
+)
+set(_LLD_HINTS
+  "/home/linuxbrew/.linuxbrew/opt/lld/bin"
+  "/home/linuxbrew/.linuxbrew/opt/llvm/bin"
+  "/usr/bin"
+)
+
+find_program(CLANG_CL_EXECUTABLE NAMES clang-cl HINTS ${_LLVM_HINTS} REQUIRED)
+find_program(LLD_LINK_EXECUTABLE NAMES lld-link HINTS ${_LLD_HINTS} REQUIRED)
+find_program(LLVM_LIB_EXECUTABLE NAMES llvm-lib HINTS ${_LLVM_HINTS} REQUIRED)
+find_program(LLVM_RC_EXECUTABLE  NAMES llvm-rc  HINTS ${_LLVM_HINTS})
+
+set(XWIN_DIR "${CMAKE_CURRENT_LIST_DIR}/xwin")
+
+set(CMAKE_C_COMPILER   "${CLANG_CL_EXECUTABLE}")
+set(CMAKE_CXX_COMPILER "${CLANG_CL_EXECUTABLE}")
+set(CMAKE_LINKER       "${LLD_LINK_EXECUTABLE}")
+set(CMAKE_AR           "${LLVM_LIB_EXECUTABLE}")
+if(LLVM_RC_EXECUTABLE)
+  set(CMAKE_RC_COMPILER "${LLVM_RC_EXECUTABLE}")
+endif()
+set(CMAKE_MT "CMAKE_MT-NOTFOUND")
+
+set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
+
+set(_XWIN_INCLUDES
+  "/imsvc${XWIN_DIR}/crt/include"
+  "/imsvc${XWIN_DIR}/sdk/include/ucrt"
+  "/imsvc${XWIN_DIR}/sdk/include/um"
+  "/imsvc${XWIN_DIR}/sdk/include/shared"
+  "/imsvc${XWIN_DIR}/sdk/include/winrt"
+)
+string(JOIN " " _XWIN_INCLUDE_FLAGS ${_XWIN_INCLUDES})
+
+set(_COMMON_CL_FLAGS "--target=x86_64-pc-windows-msvc -Wno-unused-command-line-argument ${_XWIN_INCLUDE_FLAGS}")
+set(CMAKE_C_FLAGS_INIT   "${_COMMON_CL_FLAGS}")
+set(CMAKE_CXX_FLAGS_INIT "${_COMMON_CL_FLAGS} /EHa")
+
+set(_XWIN_LIBPATHS
+  "/machine:x64"
+  "/MANIFEST:NO"
+  "/libpath:${XWIN_DIR}/crt/lib/x86_64"
+  "/libpath:${XWIN_DIR}/sdk/lib/ucrt/x86_64"
+  "/libpath:${XWIN_DIR}/sdk/lib/um/x86_64"
+)
+string(JOIN " " _XWIN_LIB_FLAGS ${_XWIN_LIBPATHS})
+
+set(CMAKE_EXE_LINKER_FLAGS_INIT    "${_XWIN_LIB_FLAGS}")
+set(CMAKE_SHARED_LINKER_FLAGS_INIT "${_XWIN_LIB_FLAGS}")
+set(CMAKE_MODULE_LINKER_FLAGS_INIT "${_XWIN_LIB_FLAGS}")
+
+# Keep /EHa after CMake's default /EHsc so SEH __try/__except stays enabled under /O2; /MANIFEST:NO avoids mt.exe on Debug links.
+add_compile_options($<$<COMPILE_LANGUAGE:CXX>:/EHa>)
+```
+
+**4. Configure and build.** From the repo folder:
+- Release build (`build/Release/OutpostResourceMap.dll`):
+  ```bash
+  cmake -G "Ninja Multi-Config" -S . -B build \
+    -DCMAKE_TOOLCHAIN_FILE=../deps/clang-cl-msvc.cmake
+  cmake --build build --config Release
+  ```
+- Hot-reload dev build for Proton (override `CORE_DLL_PATH` with Proton's `Z:` drive mapping to your Linux build output):
+  ```bash
+  cmake -G "Ninja Multi-Config" -S . -B build-dev \
+    -DCMAKE_TOOLCHAIN_FILE=../deps/clang-cl-msvc.cmake \
+    -DHOT_RELOAD=ON \
+    -DCORE_DLL_PATH="Z:$(pwd)/build-dev/Release/OutpostResourceMapCore.dll"
+  cmake --build build-dev --config Release
+  ```
+  Copy `build-dev/dev/OutpostResourceMap.dll` once into `Starfield/Data/SFSE/Plugins/`. While Starfield runs under Proton, rebuild with `cmake --build build-dev --config Release` and press `F11` (or wait ~1 s) to reload. Logs and settings live inside your Steam Proton prefix at `compatdata/1716740/pfx/drive_c/users/steamuser/Documents/My Games/Starfield/SFSE/`.
+
+**5. VS Code (CMake Tools).** `.vscode/` is gitignored; to keep CMake Tools from configuring for the Linux host without the toolchain file, add:
+- `.vscode/settings.json`:
+  ```json
+  {
+    "cmake.generator": "Ninja Multi-Config",
+    "cmake.configureSettings": {
+      "CMAKE_TOOLCHAIN_FILE": "${workspaceFolder}/../deps/clang-cl-msvc.cmake"
+    }
+  }
+  ```
+- `.vscode/cmake-kits.json`:
+  ```json
+  [
+    {
+      "name": "Windows x64 (clang-cl + xwin)",
+      "toolchainFile": "${workspaceFolder}/../deps/clang-cl-msvc.cmake"
+    }
+  ]
+  ```
+  After adding these files, run **CMake: Delete Cache and Reconfigure** from the Command Palette (and pick the `Windows x64 (clang-cl + xwin)` kit if prompted).
+
 ### Helper scripts
 The `scripts/` folder has bash helpers (run them in Git Bash from the repo folder, for example `scripts/install-dev.sh`; the install, uninstall and version scripts take `--dry-run` to show what they would do):
 

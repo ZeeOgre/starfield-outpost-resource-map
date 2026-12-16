@@ -61,7 +61,7 @@ set(PLUGIN_TARGETS OutpostResourceMap)   # targets that get the common include/d
 if(HOT_RELOAD)
   add_library(OutpostResourceMapCore SHARED src/core_exports.cpp ${CORE_SOURCES})
   add_library(OutpostResourceMapDev SHARED src/dev/stub.cpp src/log.cpp)
-  set(CORE_DLL_PATH "${CMAKE_BINARY_DIR}/Release/OutpostResourceMapCore.dll")
+  set(CORE_DLL_PATH "${CMAKE_BINARY_DIR}/Release/OutpostResourceMapCore.dll" CACHE STRING "Path the hot-reload stub loads OutpostResourceMapCore.dll from")
   configure_file(src/dev/core_path.h.in ${CMAKE_BINARY_DIR}/generated/core_path.h @ONLY)
   target_include_directories(OutpostResourceMapDev PRIVATE src ${CMAKE_BINARY_DIR}/generated)
   set_target_properties(OutpostResourceMapDev PROPERTIES OUTPUT_NAME "OutpostResourceMap" PREFIX ""

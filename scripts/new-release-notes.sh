@@ -162,8 +162,16 @@ collect_issues() {
 	numbers="$(printf '%s' "$ISSUES_ARG" | tr ',' '\n' | grep -E '^[0-9]+$' || true)"
 	branch="$(git branch --show-current)"
 	if [ -n "$PR_ARG" ]; then pr_number="$PR_ARG"
-	elif [ -n "$branch" ] && [ "$UNTIL" = "HEAD" ]; then
-		pr_number="$(api "https://api.github.com/repos/$slug/pulls?state=open&per_page=100" | js 'const p = d.find(x => x.head.ref === process.argv[1]); console.log(p ? p.number : "")' "$branch" 2>/dev/null || true)"
+	elif [ "$UNTIL" = "HEAD" ]; then
+		# The pull request of this work: its head branch has this branch's name, or its head commit is the commit checked out (a local branch can be named differently from the
+		# branch the pull request was opened from, for example one fetched from a fork, and a detached HEAD has no branch name at all).
+		local pr_list head_sha
+		head_sha="$(git rev-parse HEAD)"
+		if pr_list="$(api "https://api.github.com/repos/$slug/pulls?state=open&per_page=100")"; then
+			pr_number="$(printf '%s' "$pr_list" | js 'const p = d.find(x => x.head.ref === process.argv[1]) || d.find(x => x.head.sha === process.argv[2]); console.log(p ? p.number : "")' "$branch" "$head_sha" 2>/dev/null || true)"
+		else
+			echo "warning: the list of open pull requests could not be read from GitHub (offline, or the rate limit for requests without a token: set GH_TOKEN or GITHUB_TOKEN, or use --pull-request N)." >&2
+		fi
 	fi
 	local prs=""
 	if [ -n "$pr_number" ]; then
@@ -174,7 +182,7 @@ collect_issues() {
 			numbers+=$'\n'"$(curl -fsS --max-time 30 -H "User-Agent: release-notes-script" -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -d "$q" https://api.github.com/graphql \
 				| js 'for (const n of d.data.repository.pullRequest.closingIssuesReferences.nodes) console.log(n.number)' || true)"
 		fi
-	elif [ "$UNTIL" = "HEAD" ]; then echo "No open pull request found for branch '$branch' (use --pull-request to name one)." >&2; fi
+	elif [ "$UNTIL" = "HEAD" ]; then echo "warning: no open pull request found for branch '${branch:-(detached HEAD)}' or the commit checked out. Without the pull request description the note is written from the commit messages alone, which is usually worse: use --pull-request N to name it." >&2; fi
 	# the pull requests merged in this release (squash merges say "(#9)" in the subject): their descriptions are the maintainers' own summary of the changes
 	subjects="$(git log --pretty=%s "$SINCE..$UNTIL")"
 	for pn in $(printf '%s' "$subjects" | grep -oE '(Merge pull request #|\(#)[0-9]+' | grep -oE '[0-9]+$' || true); do

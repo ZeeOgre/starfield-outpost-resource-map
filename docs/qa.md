@@ -163,6 +163,7 @@ A display mode change (borderless to windowed) makes the game replace its swapch
 2. The log shows `overlay: device or swapchain replaced (...)`, then `overlay: startup probe ...` and `overlay: ImGui initialised`, for each change. A `resize probe` line alone (the swapchain was only resized) is also fine.
 3. Load a save on a planet and repeat step 1 if the game allows it there. Check that the panel (F1), the mini map (F2) and the Surface Map (G) all draw again at the right size and position.
 4. Change the resolution and the upscaler setting once each, then press F11 once. No crash, no `overlay: ... disabled` line.
+5. Frame generation (FSR 3 and the other upscalers; the game then presents on its own high-priority queue): switch it on and off a few times. The log shows `overlay: using swapchain direct queue ...` after each swapchain replacement, `overlay: captured scene direct queue ...` once per replacement when the game renders on a separate queue, and the panel (F1), mini map (F2) and Surface Map (G) draw steadily without flicker. Then unload with F11 (dev build): no crash.
 
 Pass criteria: no crash, no freeze, no new Event Viewer "Application Error", no `overlay: ... disabled` line.
 
