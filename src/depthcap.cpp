@@ -780,6 +780,23 @@ namespace rs
 		++g_session;
 	}
 
+	bool DepthReleaseGpu()
+	{
+		if (g_pending) {
+			const UINT64 completed = g_fence ? g_fence->GetCompletedValue() : 0;
+			if (completed == ~UINT64(0)) { g_captureStopped = true; g_pending = false; }   // device removed: nothing is running any more, release below
+			else if (completed < g_fenceVal) return g_captureStopped;   // still running: retry next frame. A stopped capture (its Signal failed) never completes: keep its resources, stop retrying
+			else g_pending = false;                                         // finished, but the result is of no use now that the map is closed
+		}
+		if (g_pendingRes) { g_pendingRes->Release(); g_pendingRes = nullptr; }
+		if (g_rb) { g_rb->Release(); g_rb = nullptr; }
+		if (g_cl) { g_cl->Release(); g_cl = nullptr; }
+		if (g_al) { g_al->Release(); g_al = nullptr; }
+		if (g_fence) { g_fence->Release(); g_fence = nullptr; }
+		g_rbSize = 0; g_fenceVal = 0;
+		return true;
+	}
+
 	void DepthTick(ID3D12Device* dev, ID3D12CommandQueue* q, const SMCamera& cam, float W, float H)
 	{
 		if (!dev || !q || !cam.hasProj || !std::isfinite(W) || !std::isfinite(H) || W <= 0 || H <= 0) return;
